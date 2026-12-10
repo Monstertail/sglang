@@ -1,0 +1,857 @@
+diff --git a/aiter/dist/device_communicators/custom_all_reduce.py b/aiter/dist/device_communicators/custom_all_reduce.py
+index 665fe60d4..83f47ffdd 100644
+--- a/aiter/dist/device_communicators/custom_all_reduce.py
++++ b/aiter/dist/device_communicators/custom_all_reduce.py
+@@ -1968,8 +1968,51 @@ class CustomAllreduce:
+         self._register_for_capturing_opt_out = not value
+         self._register_for_capturing = bool(value) and self._register_for_capturing_init
+ 
++    @property
++    def supports_graph_registration_lifetime(self) -> bool:
++        return not self.disabled and not self._is_gfx1250 and not self._use_vmm
++
++    def new_graph_registration(self):
++        """Own one capture's rank table and IPC references, without changing dispatch.
++
++        The owner must stop replay, synchronize all ranks, unmap this
++        registration on every rank, barrier, reset all its graphs, then release
++        the arena. Graph reset itself may free exported pool allocations.
++        There is deliberately no GC finalizer.
++        """
++        if not self.supports_graph_registration_lifetime:
++            raise RuntimeError(
++                "graph registration lifetime requires the gfx9 IPC backend"
++            )
++        from .graph_registration import GraphRegistration
++
++        # Keep arenas alive even if a caller accidentally drops its lease. A
++        # forgotten explicit retirement must leak, never leave a replay dangling.
++        if not hasattr(self, "_graph_registrations"):
++            self._graph_registrations = {}
++        arena = None
++        error = None
++        try:
++            arena = torch.empty_like(self.rank_data)
++        except Exception as exc:
++            error = exc
++        ready = self._pool.all_gather_object(error is None)
++        if not all(ready):
++            if error is not None:
++                raise error
++            raise RuntimeError("a peer could not allocate the graph registration arena")
++        return GraphRegistration(self, ops, arena)
++
++    def graph_registration_stats(self) -> dict[str, int]:
++        if not self.supports_graph_registration_lifetime:
++            raise RuntimeError(
++                "graph registration lifetime requires the gfx9 IPC backend"
++            )
++        generations, slots, handles = ops.graph_registration_stats(self._ptr)
++        return {"generations": generations, "slots": slots, "ipc_handles": handles}
++
+     @contextmanager
+-    def capture(self):
++    def capture(self, *, _graph_owned=False):
+         """
+         The main responsibility of this context manager is the
+         flush_graph_buffers call at the end of the context.
+@@ -1978,14 +2021,25 @@ class CustomAllreduce:
+         prev_register = self._register_for_capturing
+         if not self.disabled and not self._use_vmm:
+             self._register_for_capturing = self._agree_capture_path()
++        error = None
+         try:
+             self._IS_CAPTURING = True
+             try:
+                 yield
++            except BaseException as exc:
++                error = exc
+             finally:
+                 self._IS_CAPTURING = False
+-            # A failed capture is discarded; registering its buffers would
+-            # only exchange a partial, possibly rank-dependent set.
++            if _graph_owned:
++                # Do not let a successful rank flush while a failed rank skips
++                # the exchange. This cannot rescue a rank hung inside a kernel.
++                completed = self._pool.all_gather_object(error is None)
++                if not all(completed):
++                    if error is not None:
++                        raise error
++                    raise RuntimeError("a peer failed during graph-owned capture")
++            if error is not None:
++                raise error
+             if not self.disabled:
+                 self._pool.flush_graph_buffers(self._ptr)
+         finally:
+@@ -3420,6 +3474,10 @@ class CustomAllreduce:
+         )
+ 
+     def close(self):
++        if getattr(self, "_graph_registrations", None):
++            raise RuntimeError(
++                "retire graph registrations before closing custom allreduce"
++            )
+         # Not gated on self.disabled: the one-shot holds an IPC inbox opened
+         # against every peer, and those handles have to be released before the
+         # process group goes away regardless of the slot's state.
+diff --git a/aiter/dist/device_communicators/graph_registration.py b/aiter/dist/device_communicators/graph_registration.py
+new file mode 100644
+index 000000000..2ad27234f
+--- /dev/null
++++ b/aiter/dist/device_communicators/graph_registration.py
+@@ -0,0 +1,72 @@
++# SPDX-License-Identifier: MIT
++# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
++"""Explicit lifetime for an IPC custom-allreduce capture generation."""
++
++from contextlib import contextmanager
++
++
++class GraphRegistration:
++    def __init__(self, communicator, ops, arena):
++        self.communicator = communicator
++        self._ops = ops
++        self._arena = arena
++        self._generation = None
++        self._active = False
++        self._released = False
++        self._unmapped = False
++
++    @contextmanager
++    def capture(self):
++        if self._generation is not None or self._released:
++            raise RuntimeError("a graph registration can capture only once")
++        comm = self.communicator
++        error = None
++        try:
++            self._generation = self._ops.begin_graph_registration(
++                comm._ptr, self._arena.data_ptr(), self._arena.numel()
++            )
++            comm._graph_registrations[self._generation] = self._arena
++            self._active = True
++        except Exception as exc:
++            error = exc
++        try:
++            ready = comm._pool.all_gather_object(error is None)
++            if not all(ready):
++                if error is not None:
++                    raise error
++                raise RuntimeError("a peer could not create a graph registration")
++            with comm.capture(_graph_owned=True):
++                yield self
++        finally:
++            if self._active:
++                self._ops.end_graph_registration(comm._ptr, self._generation)
++                self._active = False
++
++    def unmap(self):
++        """Drop this generation's peer references after every rank is idle.
++
++        Keep the arena pinned until the graphs have been reset. Every rank must
++        finish this phase before any rank resets graphs or frees exported inputs.
++        """
++        if self._active:
++            raise RuntimeError("cannot release an active graph registration")
++        if self._unmapped:
++            return
++        if self._generation is not None:
++            self._ops.release_graph_registration(
++                self.communicator._ptr, self._generation
++            )
++        self._unmapped = True
++
++    def release(self):
++        """Release the arena after unmap, a peer barrier, and graph reset."""
++        if self._active:
++            raise RuntimeError("cannot release an active graph registration")
++        if self._released:
++            return
++        if not self._unmapped:
++            raise RuntimeError("unmap peer references before releasing the graph arena")
++        if self._generation is not None:
++            del self.communicator._graph_registrations[self._generation]
++        self._arena = None
++        self._released = True
+diff --git a/aiter/ops/custom_all_reduce.py b/aiter/ops/custom_all_reduce.py
+index 520abba5a..4ea485fe2 100644
+--- a/aiter/ops/custom_all_reduce.py
++++ b/aiter/ops/custom_all_reduce.py
+@@ -607,3 +607,20 @@ def launch_fused_allreduce_mhc_post_split(
+         reg_ptr=reg_ptr,
+         reg_bytes=reg_bytes,
+     )
++
++
++# Experimental graph-owned registration arenas (gfx9 IPC backend only).
++@compile_ops(MD_NAME, develop=True)
++def begin_graph_registration(_fa: int, data: int, size: int) -> int: ...
++
++
++@compile_ops(MD_NAME, develop=True)
++def end_graph_registration(_fa: int, generation: int) -> None: ...
++
++
++@compile_ops(MD_NAME, develop=True)
++def release_graph_registration(_fa: int, generation: int) -> None: ...
++
++
++@compile_ops(MD_NAME, develop=True)
++def graph_registration_stats(_fa: int) -> list[int]: ...
+diff --git a/csrc/include/custom_all_reduce.cuh b/csrc/include/custom_all_reduce.cuh
+index 3650c95ff..feab9d8f2 100644
+--- a/csrc/include/custom_all_reduce.cuh
++++ b/csrc/include/custom_all_reduce.cuh
+@@ -18,6 +18,7 @@
+ #include "aiter_hip_common.h"
+ #include "hip_float8.h"
+ #include "mx_quant_utils.h"
++#include "graph_ipc_references.h"
+ #include "opus/opus.hpp"
+ #include "quant_amax_floor.h"
+ #include <hip/hip_bf16.h>
+@@ -4717,6 +4718,68 @@ class CustomAllreduce
+     // Lamport path of allreduce() (initLamport); null keeps the original dispatch.
+     std::unique_ptr<LamportState> lamport_;
+ 
++    GraphIpcReferences<IPC_KEY> graph_ipc_references_;
++    struct GraphRegistration
++    {
++        RankData* begin;
++        RankData* end;
++        size_t used = 0;
++    };
++    std::map<uint64_t, GraphRegistration> graph_registrations_;
++    RankData *saved_rank_data_base_ = nullptr, *saved_rank_data_end_ = nullptr;
++
++    // Only the address table is generation-local. Signal/staging/Lamport state,
++    // permanent registrations, dispatch and all device kernels are unchanged.
++    uint64_t begin_graph_registration(void* data, size_t bytes)
++    {
++        if(!data || bytes < sizeof(RankData) ||
++           !graph_unreg_input_buffers_.empty() || !graph_unreg_output_buffers_.empty())
++            throw std::runtime_error("invalid graph arena or unflushed graph buffers");
++        auto id = graph_ipc_references_.begin();
++        auto begin = reinterpret_cast<RankData*>(data);
++        auto end = begin + bytes / sizeof(RankData);
++        graph_registrations_.emplace(id, GraphRegistration{begin, end, 0});
++        saved_rank_data_base_ = d_rank_data_base_;
++        saved_rank_data_end_ = d_rank_data_end_;
++        d_rank_data_base_ = begin;
++        d_rank_data_end_ = end;
++        return id;
++    }
++
++    void end_graph_registration(uint64_t id)
++    {
++        if(graph_ipc_references_.active() != id)
++            throw std::runtime_error("graph registration is not active");
++        auto& arena = graph_registrations_.at(id);
++        arena.used = (d_rank_data_base_ - arena.begin) + (arena.end - d_rank_data_end_);
++        // Also discard reservations from a failed/partially registered capture.
++        graph_unreg_input_buffers_.clear();
++        graph_unreg_output_buffers_.clear();
++        d_rank_data_base_ = saved_rank_data_base_;
++        d_rank_data_end_ = saved_rank_data_end_;
++        saved_rank_data_base_ = saved_rank_data_end_ = nullptr;
++        graph_ipc_references_.end(id);
++    }
++
++    void release_graph_registration(uint64_t id)
++    {
++        for(const auto& key : graph_ipc_references_.release(id))
++        {
++            auto it = ipc_handles_.find(key);
++            HIP_CALL(hipIpcCloseMemHandle(it->second));
++            ipc_handles_.erase(it);
++        }
++        graph_registrations_.erase(id);
++    }
++
++    std::vector<int64_t> graph_registration_stats() const
++    {
++        int64_t slots = 0;
++        for(const auto& entry : graph_registrations_)
++            slots += entry.second.used;
++        return {int64_t(graph_registrations_.size()), slots, int64_t(ipc_handles_.size())};
++    }
++
+     template <typename T>
+     T* local_tmp_reduced_ptr() const
+     {
+@@ -4791,7 +4854,7 @@ class CustomAllreduce
+                            sizeof(uint32_t) * LL128_MAX_BLOCK_NUM));
+     }
+ 
+-    char* open_ipc_handle(const void* ipc_handle)
++    char* open_ipc_handle(const void* ipc_handle, bool graph_owned = false)
+     {
+         auto [it, new_handle] = ipc_handles_.insert({*((IPC_KEY*)ipc_handle), nullptr});
+         if(new_handle)
+@@ -4802,6 +4865,7 @@ class CustomAllreduce
+                                          hipIpcMemLazyEnablePeerAccess));
+             it->second = ipc_ptr;
+         }
++        graph_ipc_references_.acquire(*((const IPC_KEY*)ipc_handle), graph_owned);
+         return it->second;
+     }
+ 
+@@ -4863,6 +4927,8 @@ class CustomAllreduce
+                                const int64_t* offsets,
+                                void* self)
+     {
++        if(graph_ipc_references_.active())
++            throw std::runtime_error("explicit buffer registration inside a graph arena is unsupported");
+         check_rank_data_capacity();
+         RankData data;
+         for(int i = 0; i < world_size_; i++)
+@@ -4887,6 +4953,8 @@ class CustomAllreduce
+                                 const int64_t* offsets,
+                                 void* self)
+     {
++        if(graph_ipc_references_.active())
++            throw std::runtime_error("explicit buffer registration inside a graph arena is unsupported");
+         check_rank_data_capacity();
+         RankData data;
+         for(int i = 0; i < world_size_; i++)
+@@ -4996,7 +5064,7 @@ class CustomAllreduce
+                 {
+                     auto* ipc_handle_ptr =
+                         (const hipIpcMemHandle_t*)handles_per_rank[j] + i;
+-                    char* handle = open_ipc_handle(ipc_handle_ptr);
++                    char* handle = open_ipc_handle(ipc_handle_ptr, true);
+                     handle += offsets_per_rank[j][i];
+                     rd.ptrs[j] = handle;
+                 }
+@@ -5017,7 +5085,7 @@ class CustomAllreduce
+                 {
+                     auto* ipc_handle_ptr =
+                         (const hipIpcMemHandle_t*)handles_per_rank[j] + num_input_buffers + i;
+-                    char* handle = open_ipc_handle(ipc_handle_ptr);
++                    char* handle = open_ipc_handle(ipc_handle_ptr, true);
+                     handle += offsets_per_rank[j][num_input_buffers + i];
+                     rd.ptrs[j] = handle;
+                 }
+diff --git a/csrc/include/custom_all_reduce.h b/csrc/include/custom_all_reduce.h
+index 001ca7e69..c4b4125b0 100644
+--- a/csrc/include/custom_all_reduce.h
++++ b/csrc/include/custom_all_reduce.h
+@@ -167,6 +167,10 @@ void fused_qknorm_allreduce_rope(fptr_t _fa,
+                                  int64_t reg_ptr,
+                                  int64_t reg_bytes);
+ void dispose(fptr_t _fa);
++int64_t begin_graph_registration(fptr_t _fa, int64_t data, int64_t bytes);
++void end_graph_registration(fptr_t _fa, int64_t id);
++void release_graph_registration(fptr_t _fa, int64_t id);
++std::vector<int64_t> graph_registration_stats(fptr_t _fa);
+ int64_t meta_size();
+ int64_t lamportBufferSize(int64_t world_size);
+ void initLamport(fptr_t _fa,
+diff --git a/csrc/include/graph_ipc_references.h b/csrc/include/graph_ipc_references.h
+new file mode 100644
+index 000000000..c7205d695
+--- /dev/null
++++ b/csrc/include/graph_ipc_references.h
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <map>
++#include <set>
++#include <stdexcept>
++#include <vector>
++
++namespace aiter {
++
++// Host-only ownership ledger. Keys identify an IPC allocation, not a tensor
++// address (several tensors/graphs can share the same allocation). Unscoped
++// registrations remain pinned for the communicator's lifetime.
++template <typename Key>
++class GraphIpcReferences
++{
++    uint64_t next_ = 1;
++    uint64_t active_ = 0;
++    std::map<uint64_t, std::set<Key>> graphs_;
++    std::map<Key, size_t> references_;
++    std::set<Key> permanent_;
++
++public:
++    uint64_t active() const { return active_; }
++    size_t size() const { return graphs_.size(); }
++
++    uint64_t begin()
++    {
++        if(active_)
++            throw std::runtime_error("nested graph registration is not supported");
++        auto id = next_++;
++        graphs_.emplace(id, std::set<Key>{});
++        active_ = id;
++        return id;
++    }
++
++    void end(uint64_t id)
++    {
++        if(!id || id != active_)
++            throw std::runtime_error("graph registration is not active");
++        active_ = 0;
++    }
++
++    void acquire(const Key& key, bool graph_owned)
++    {
++        if(graph_owned && active_)
++        {
++            if(graphs_.at(active_).insert(key).second)
++                ++references_[key];
++        }
++        else
++            permanent_.insert(key);
++    }
++
++    // Caller must have retired every graph in this generation on every rank.
++    std::vector<Key> release(uint64_t id)
++    {
++        if(!id || id == active_ || !graphs_.count(id))
++            throw std::runtime_error("cannot release an active or unknown graph registration");
++        std::vector<Key> unused;
++        for(const auto& key : graphs_.at(id))
++        {
++            auto it = references_.find(key);
++            if(--it->second == 0)
++            {
++                references_.erase(it);
++                if(!permanent_.count(key))
++                    unused.push_back(key);
++            }
++        }
++        graphs_.erase(id);
++        return unused;
++    }
++};
++
++} // namespace aiter
+diff --git a/csrc/kernels/custom_all_reduce.cu b/csrc/kernels/custom_all_reduce.cu
+index 646dc3332..7c880e7ad 100644
+--- a/csrc/kernels/custom_all_reduce.cu
++++ b/csrc/kernels/custom_all_reduce.cu
+@@ -67,6 +67,29 @@ void dispose(fptr_t _fa)
+     delete fa;
+ }
+ 
++int64_t begin_graph_registration(fptr_t _fa, int64_t data, int64_t bytes)
++{
++    if(bytes <= 0)
++        throw std::invalid_argument("graph arena size must be positive");
++    return reinterpret_cast<aiter::CustomAllreduce*>(_fa)->begin_graph_registration(
++        reinterpret_cast<void*>(data), bytes);
++}
++
++void end_graph_registration(fptr_t _fa, int64_t id)
++{
++    reinterpret_cast<aiter::CustomAllreduce*>(_fa)->end_graph_registration(id);
++}
++
++void release_graph_registration(fptr_t _fa, int64_t id)
++{
++    reinterpret_cast<aiter::CustomAllreduce*>(_fa)->release_graph_registration(id);
++}
++
++std::vector<int64_t> graph_registration_stats(fptr_t _fa)
++{
++    return reinterpret_cast<aiter::CustomAllreduce*>(_fa)->graph_registration_stats();
++}
++
+ int64_t meta_size() { return sizeof(aiter::Signal); }
+ 
+ // ---- Lamport path of all_reduce ----
+diff --git a/csrc/pybind/custom_all_reduce_pybind.cu b/csrc/pybind/custom_all_reduce_pybind.cu
+index 547467f31..efd770fe5 100644
+--- a/csrc/pybind/custom_all_reduce_pybind.cu
++++ b/csrc/pybind/custom_all_reduce_pybind.cu
+@@ -7,4 +7,8 @@
+ PYBIND11_MODULE(AITER_EXTENSION_NAME, m)
+ {
+       CUSTOM_ALL_REDUCE_PYBIND;
+-}
+\ No newline at end of file
++      m.def("begin_graph_registration", &aiter::begin_graph_registration);
++      m.def("end_graph_registration", &aiter::end_graph_registration);
++      m.def("release_graph_registration", &aiter::release_graph_registration);
++      m.def("graph_registration_stats", &aiter::graph_registration_stats);
++}
+diff --git a/op_tests/multigpu_tests/test_graph_registration_lifetime.py b/op_tests/multigpu_tests/test_graph_registration_lifetime.py
+new file mode 100644
+index 000000000..e3d5e9592
+--- /dev/null
++++ b/op_tests/multigpu_tests/test_graph_registration_lifetime.py
+@@ -0,0 +1,203 @@
++# SPDX-License-Identifier: MIT
++# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
++"""Run with torchrun --standalone --nproc-per-node=2 (or 4/8) this_file.py.
++
++No model required. Fail rather than skip if the requested registered gfx9 path
++does not execute. Set GRAPH_REGISTRATION_CYCLES to change the default 128.
++"""
++
++import json
++import os
++from datetime import timedelta
++
++import torch
++import torch.distributed as dist
++
++
++def main():
++    if not torch.version.hip:
++        raise RuntimeError("requires ROCm and the patched AITER gfx9 IPC backend")
++    os.environ["AITER_CUSTOM_AR_DISABLE_LAMPORT"] = "1"
++    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
++    torch.cuda.memory._set_allocator_settings("expandable_segments:False")
++    dist.init_process_group("gloo", timeout=timedelta(seconds=90))
++    from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
++
++    rank, world = dist.get_rank(), dist.get_world_size()
++    if world not in (2, 4, 8):
++        raise RuntimeError("use 2, 4 or 8 ranks on one node")
++    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
++    comm = CustomAllreduce(dist.group.WORLD, device, max_size=32 * 1024**2)
++    assert comm.supports_graph_registration_lifetime
++    assert comm.enable_register_for_capturing
++    baseline = comm.graph_registration_stats()
++    stream = torch.cuda.Stream(device=device)
++    cycles = int(os.environ.get("GRAPH_REGISTRATION_CYCLES", "128"))
++    assert cycles >= 2
++
++    def barrier():
++        dist.monitored_barrier(timeout=timedelta(seconds=60), wait_all_ranks=True)
++
++    def retire(graph, registration):
++        torch.cuda.synchronize()
++        barrier()
++        registration.unmap()
++        barrier()  # graph.reset itself can free exported pool allocations
++        graph.reset()
++        registration.release()
++
++    def run_case(dtype):
++        shape = (world * 4, 1024)
++        # Different graph inputs share a single allocation: retirement must
++        # preserve its mapping while the retained graph still needs it.
++        shared = torch.empty((3, *shape), dtype=dtype, device=device)
++        inputs = [shared[i] for i in range(3)]
++        residual = torch.zeros(shape, dtype=dtype, device=device)
++        weight = torch.ones(shape[-1], dtype=dtype, device=device)
++        outputs = []
++        for _ in range(3):
++            outputs.append(
++                (
++                    torch.empty(shape, dtype=dtype, device=device),
++                    torch.empty(
++                        (shape[0] * world, shape[1]), dtype=dtype, device=device
++                    ),
++                    torch.empty(
++                        (shape[0] // world, shape[1]), dtype=dtype, device=device
++                    ),
++                    torch.empty(shape, dtype=dtype, device=device),
++                    torch.empty(shape, dtype=dtype, device=device),
++                )
++            )
++
++        def operations(index, registered):
++            x = inputs[index]
++            ar, ag, rs, norm, res_out = outputs[index]
++            comm.all_reduce(x, out=ar, registered_input=registered)
++            if registered:
++                comm.all_gather_reg(x, out=ag)
++            else:
++                comm.all_gather_unreg(x, out=ag)
++            comm.reduce_scatter(x, rs, registered=registered)
++            if dtype == torch.bfloat16:
++                comm.fused_ar_rms(
++                    x,
++                    residual,
++                    out=norm,
++                    res_out=res_out,
++                    w=weight,
++                    eps=1e-6,
++                    registered=registered,
++                )
++
++        shared.fill_(rank + 1)
++        # Compile/initialize kernels before recording.
++        for _ in range(2):
++            operations(0, False)
++        torch.cuda.synchronize()
++        barrier()
++        stream.wait_stream(torch.cuda.current_stream())
++
++        def capture(index, fail_rank=None):
++            graph = torch.cuda.CUDAGraph()
++            registration = comm.new_graph_registration()
++            try:
++                with registration.capture(), torch.cuda.graph(graph, stream=stream):
++                    operations(index, True)
++                    if rank == fail_rank:
++                        raise ValueError("injected failure after recorded collectives")
++            except (ValueError, RuntimeError) as error:
++                retire(graph, registration)
++                expected_failure = (
++                    "injected failure after recorded collectives"
++                    if rank == fail_rank
++                    else "a peer failed during graph-owned capture"
++                )
++                if fail_rank is None or expected_failure not in str(error):
++                    raise
++                return None
++            if fail_rank is not None:
++                raise AssertionError("every rank must reject the partial generation")
++            return graph, registration
++
++        def check(graph, index, scale):
++            inputs[index].fill_(scale * (rank + 1))
++            graph.replay()
++            torch.cuda.synchronize()
++            ar, ag, rs, norm, res_out = outputs[index]
++            expected_sum = scale * world * (world + 1) / 2
++            torch.testing.assert_close(
++                ar, torch.full_like(ar, expected_sum), rtol=0, atol=0
++            )
++            torch.testing.assert_close(
++                rs, torch.full_like(rs, expected_sum), rtol=0, atol=0
++            )
++            expected_ag = torch.cat(
++                [
++                    torch.full_like(inputs[index], scale * (peer + 1))
++                    for peer in range(world)
++                ]
++            )
++            torch.testing.assert_close(ag, expected_ag, rtol=0, atol=0)
++            if dtype == torch.bfloat16:
++                torch.testing.assert_close(
++                    res_out, torch.full_like(res_out, expected_sum), rtol=0, atol=0
++                )
++                expected_norm = expected_sum / (expected_sum**2 + 1e-6) ** 0.5
++                torch.testing.assert_close(
++                    norm, torch.full_like(norm, expected_norm), rtol=0, atol=0.004
++                )
++
++        kept = capture(0)
++        kept_stats = comm.graph_registration_stats()
++        assert kept_stats["generations"] == 1 and kept_stats["slots"] > 0
++        for cycle in range(cycles):
++            # Alternate shared-allocation and fresh-address generations.
++            inputs[1] = (
++                shared[1] if cycle % 2 == 0 else torch.full_like(shared[1], rank + 1)
++            )
++            current = capture(1)
++            assert comm.graph_registration_stats()["generations"] == 2
++            check(current[0], 1, 2)
++            retire(*current)
++            assert comm.graph_registration_stats() == kept_stats
++            # Inject rank-local failure AFTER several graph nodes are recorded.
++            if cycle % 8 == 0:
++                capture(2, fail_rank=cycle % world)
++                assert comm.graph_registration_stats() == kept_stats
++            check(kept[0], 0, 1)
++            # Eager staging still uses the communicator's permanent table.
++            operations(2, False)
++            torch.cuda.synchronize()
++            torch.testing.assert_close(
++                outputs[2][0],
++                torch.full_like(outputs[2][0], world * (world + 1) / 2),
++                rtol=0,
++                atol=0,
++            )
++            if rank == 0:
++                print(
++                    json.dumps({"cycle": cycle, "dtype": str(dtype), **kept_stats}),
++                    flush=True,
++                )
++        retire(*kept)
++        assert comm.graph_registration_stats() == baseline
++
++    try:
++        for dtype in (torch.float32, torch.bfloat16):
++            run_case(dtype)
++        if rank == 0:
++            print(
++                json.dumps(
++                    {"result": "PASS", "cycles_per_dtype": cycles, "baseline": baseline}
++                )
++            )
++    finally:
++        # Never invalidate retained graphs while reporting a failed assertion.
++        if comm.graph_registration_stats()["generations"] == 0:
++            comm.close()
++        dist.destroy_process_group()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_graph_registration_lifetime.py b/tests/test_graph_registration_lifetime.py
+new file mode 100644
+index 000000000..cb9c5a5fd
+--- /dev/null
++++ b/tests/test_graph_registration_lifetime.py
+@@ -0,0 +1,160 @@
++"""Host ownership checks; deliberately import no GPU extension."""
++
++import importlib.util
++import shutil
++import subprocess
++from contextlib import contextmanager
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++ROOT = Path(__file__).resolve().parents[1]
++spec = importlib.util.spec_from_file_location(
++    "graph_registration",
++    ROOT / "aiter/dist/device_communicators/graph_registration.py",
++)
++module = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(module)
++
++
++def test_native_shared_ipc_references(tmp_path):
++    """An old graph, an eager pin and a new graph can share one IPC mapping."""
++    compiler = shutil.which("c++")
++    assert compiler, "this test requires a host C++ compiler"
++    source = tmp_path / "references.cpp"
++    source.write_text(r"""
++#include "graph_ipc_references.h"
++#include <cassert>
++int main() {
++    aiter::GraphIpcReferences<int> refs;
++    refs.acquire(1, false); // communicator-owned signal/input allocation
++    auto old = refs.begin();
++    refs.acquire(1, true);
++    refs.acquire(2, true);
++    refs.acquire(2, true); // repeated nodes within a generation count once
++    bool blocked = false;
++    try { refs.release(old); } catch (const std::runtime_error&) { blocked = true; }
++    assert(blocked);
++    blocked = false;
++    try { refs.begin(); } catch (const std::runtime_error&) { blocked = true; }
++    assert(blocked);
++    refs.end(old);
++    auto next = refs.begin();
++    refs.acquire(2, true);
++    refs.acquire(3, true);
++    refs.end(next);
++    assert(refs.release(old).empty()); // next still holds allocation 2
++    auto unused = refs.release(next);
++    assert((unused == std::vector<int>{2, 3})); // permanent 1 survives
++    assert(refs.size() == 0);
++    for (int i = 0; i < 10000; ++i) {
++        auto id = refs.begin();
++        refs.acquire(4, true);
++        refs.end(id);
++        assert((refs.release(id) == std::vector<int>{4}));
++        assert(refs.size() == 0);
++    }
++    // An allocation originally owned by a graph can become permanent later.
++    auto id = refs.begin();
++    refs.acquire(5, true);
++    refs.end(id);
++    refs.acquire(5, false);
++    assert(refs.release(id).empty());
++}
++""")
++    executable = tmp_path / "references"
++    subprocess.run(
++        [
++            compiler,
++            "-std=c++17",
++            "-Wall",
++            "-Wextra",
++            "-Werror",
++            "-I",
++            str(ROOT / "csrc/include"),
++            str(source),
++            "-o",
++            str(executable),
++        ],
++        check=True,
++    )
++    subprocess.run([str(executable)], check=True)
++
++
++class Native:
++    def __init__(self):
++        self.active = False
++        self.fail_release = False
++
++    def begin_graph_registration(self, *args):
++        self.active = True
++        return 1
++
++    def end_graph_registration(self, *args):
++        assert self.active
++        self.active = False
++
++    def release_graph_registration(self, *args):
++        assert not self.active
++        if self.fail_release:
++            raise RuntimeError("native release failed")
++
++
++def test_failed_capture_retains_arena_until_explicit_retirement():
++    native = Native()
++
++    @contextmanager
++    def capture(**kwargs):
++        yield
++
++    arena = SimpleNamespace(data_ptr=lambda: 1024, numel=lambda: 4096)
++    comm = SimpleNamespace(
++        _ptr=7,
++        _graph_registrations={},
++        capture=capture,
++        _pool=SimpleNamespace(all_gather_object=lambda ok: [ok, ok]),
++    )
++    lease = module.GraphRegistration(comm, native, arena)
++    with pytest.raises(ValueError, match="partial graph"):
++        with lease.capture():
++            with pytest.raises(RuntimeError, match="active"):
++                lease.release()
++            raise ValueError("partial graph")
++    assert not native.active
++    assert comm._graph_registrations == {1: arena}
++    native.fail_release = True
++    with pytest.raises(RuntimeError, match="unmap peer"):
++        lease.release()
++    with pytest.raises(RuntimeError, match="native release"):
++        lease.unmap()
++    assert comm._graph_registrations == {1: arena}
++    native.fail_release = False
++    lease.unmap()
++    assert comm._graph_registrations == {1: arena}
++    lease.release()
++    lease.release()
++    assert comm._graph_registrations == {}
++    with pytest.raises(RuntimeError, match="only once"):
++        with lease.capture():
++            pass
++
++
++def test_peer_begin_failure_unwinds_local_arena():
++    native = Native()
++    comm = SimpleNamespace(
++        _ptr=7,
++        _graph_registrations={},
++        _pool=SimpleNamespace(all_gather_object=lambda ok: [True, False]),
++    )
++    lease = module.GraphRegistration(
++        comm, native, SimpleNamespace(data_ptr=lambda: 1024, numel=lambda: 4096)
++    )
++    with pytest.raises(RuntimeError, match="peer could not create"):
++        with lease.capture():
++            pytest.fail("body must not run")
++    assert not native.active
++    assert len(comm._graph_registrations) == 1
++    lease.unmap()
++    lease.release()
++    assert comm._graph_registrations == {}

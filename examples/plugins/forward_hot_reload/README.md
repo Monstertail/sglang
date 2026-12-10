@@ -8,7 +8,7 @@ The plugin is primarily for **kernel-agent development and full-model evaluation
 
 The earlier plugin monkey-patched new methods onto `Scheduler` and assumed `Scheduler.handle_rpc_request` dynamically looked them up. That stopped working after upstream SGLang moved to an allowlisted `RPC_METHODS` routed through `weight_updater`.
 
-The refactored plugin uses SGLang's existing `HookRegistry` (`HookType.AROUND`) to intercept **only** the two namespaced control RPCs `plugin_forward_hot_reload` and `plugin_restore_forward`. All other RPC requests are immediately delegated to the original Scheduler handler. No normal scheduling or model-forward hot path is hooked, and **no SGLang Core file is modified**.
+The refactored plugin uses SGLang's existing `HookRegistry` (`HookType.AROUND`) to intercept **only** the two namespaced control RPCs `plugin_forward_hot_reload` and `plugin_restore_forward`. All other RPC requests are immediately delegated to the original Scheduler handler. No normal scheduling or model-forward hot path is hooked, and the original plugin needs no SGLang Core changes. This experimental branch adds opt-in core/AITER graph-registration ownership; see [the cluster runbook](experimental/README.md).
 
 The plugin reuses upstream `ModelRunner.recapture_decode_cuda_graph()`; it does not introduce its own graph capture algorithm. The candidate loader, TP checks, state guard, and rollback remain in the existing `forward_hot_reload.py` module.
 

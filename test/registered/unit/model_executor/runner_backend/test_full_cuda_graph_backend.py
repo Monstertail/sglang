@@ -59,6 +59,7 @@ def _make_backend(runner):
     """Build a ``FullCudaGraphBackend`` without running ``__init__`` (which would
     touch CUDA), wiring just the attributes ``capture_one`` reads."""
     backend = FullCudaGraphBackend.__new__(FullCudaGraphBackend)
+    backend._graph_registration_resources = None
     backend._graphs = {}
     backend._outputs = {}
     backend._capture_inputs = {}
@@ -109,6 +110,44 @@ class TestCaptureOneNoProfiling(CustomTestCase):
         graph.reset.side_effect = lambda: self.assertIsNotNone(reference())
         backend.cleanup()
         self.assertIsNone(reference())
+
+    def test_partial_owned_graph_is_retained_until_cleanup(self):
+        from sglang.srt.distributed.graph_registration import GraphRegistrationResources
+
+        backend = _make_backend(_make_runner(enable_profile=False, profiler=None))
+        backend._graph_registration_resources = GraphRegistrationResources(
+            backend._device_module
+        )
+        key = ShapeKey(size=4)
+        state = {"live": True}
+        graph = SimpleNamespace(reset=lambda: state.update(live=False))
+        calls = 0
+
+        def forward():
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise ValueError("partial capture")
+
+        with mock.patch("torch.cuda.CUDAGraph", return_value=graph):
+            with self.assertRaisesRegex(ValueError, "partial capture"):
+                backend.capture_one(key, forward)
+        self.assertIs(backend._graphs[key], graph)
+        backend.cleanup()
+        self.assertFalse(state["live"])
+        self.assertFalse(backend._graphs)
+        self.assertIsNone(backend._graph_registration_resources)
+
+    def test_retiring_backend_cannot_replay(self):
+        backend = _make_backend(_make_runner(enable_profile=False, profiler=None))
+        key = ShapeKey(size=4)
+        graph = mock.Mock()
+        backend._graphs[key] = graph
+        backend._graph_registration_resources = SimpleNamespace(retiring=True)
+        self.assertFalse(backend.can_run(None, key))
+        with self.assertRaisesRegex(RuntimeError, "retiring"):
+            backend.replay(key, None)
+        graph.replay.assert_not_called()
 
     def test_prefill_shapes_share_one_output_storage(self):
         runner = _make_runner(enable_profile=False, profiler=None, mode_name="EXTEND")

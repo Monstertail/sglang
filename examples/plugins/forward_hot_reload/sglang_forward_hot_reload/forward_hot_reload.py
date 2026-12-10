@@ -28,8 +28,9 @@ candidate is refused at build or its capture is rejected. A teardown that
 raises on any rank stops the engine, and so does a failed capture once a
 restore's teardown has run.
 
-A recapture captures custom all-reduce through its init-time input buffer (see
-``custom_allreduce``), so an engine can recapture without a limit.
+A recapture normally captures custom all-reduce through its init-time input
+buffer (see ``custom_allreduce``). The experimental graph-lifetime mode instead
+preserves the capture policy and reclaims retired graphs' registrations.
 """
 
 import contextlib
@@ -262,6 +263,10 @@ def _unwind(scheduler, name, what: str) -> None:
 
 
 def _report(scheduler, status_dir, result: dict) -> str:
+    if custom_allreduce.graph_lifetime_enabled():
+        result["custom_ar_resources"] = _every_rank(
+            scheduler, custom_allreduce.resource_stats()
+        )
     text = json.dumps(result)
     if status_dir is not None:
         rank = dist.get_rank(scheduler.tp_group.cpu_group)

@@ -1424,20 +1424,41 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # Trigger CUDA graph capture for specific shapes.
         # Capture the large shapes first so that the smaller shapes
         # can reuse the memory pool allocated for the large shapes.
-        with freeze_gc(get_exec().graph.enable_cudagraph_gc):
-            with (
-                graph_capture(
-                    stream=get_or_create_global_graph_capture_stream()
-                ) as graph_capture_context,
-                profile_context as prof,
-            ):
-                self.stream = graph_capture_context.stream
-                with self.backend.capture_session(self.stream):
-                    self._capture_one_stream()
+        resources = None
+        if envs.SGLANG_ENABLE_GRAPH_REGISTRATION_LIFETIME.get():
+            from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
+                FullCudaGraphBackend,
+            )
 
-        if self.enable_profile_cuda_graph:
-            self.backend.finish_capture_profile(profile_options, prof)
-        self._profiler = None
+            if not isinstance(self.backend, FullCudaGraphBackend):
+                raise RuntimeError(
+                    "graph registration lifetime requires full decode graphs"
+                )
+            resources = self.backend.graph_registration_resources()
+        try:
+            with freeze_gc(get_exec().graph.enable_cudagraph_gc):
+                with (
+                    graph_capture(
+                        stream=get_or_create_global_graph_capture_stream(),
+                        graph_resources=resources,
+                    ) as graph_capture_context,
+                    profile_context as prof,
+                ):
+                    self.stream = graph_capture_context.stream
+                    with self.backend.capture_session(self.stream):
+                        self._capture_one_stream()
+            if resources is not None:
+                resources.report("captured")
+            if self.enable_profile_cuda_graph:
+                self.backend.finish_capture_profile(profile_options, prof)
+        except BaseException:
+            if resources is not None:
+                # All capture contexts have exited, including native arena end.
+                # Retire peer imports before resetting partial graphs/pools.
+                self.backend.cleanup()
+            raise
+        finally:
+            self._profiler = None
 
     def _capture_one_stream(self) -> None:
         avail_mem = get_available_gpu_memory(

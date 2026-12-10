@@ -1,0 +1,98 @@
+{
+  "date": "2026-12-09",
+  "status": "EXPERIMENTAL: local CPU checks only; cluster acceptance pending",
+  "sglang_base": "cbc24b9ba33ae26c5dee55d868275c83580c2166",
+  "sglang_branch": "codex/graph-registration-lifetime",
+  "aiter_base": "581579ab51ca26ddd4a08a6aa6aa983a78aaf276",
+  "aiter_local_commit": "ddc2e3fdc6e3bcda4c584dde6f78188cb8b75e18",
+  "aiter_distribution": "Companion patch in this directory; the local AITER commit is not pushed upstream.",
+  "aiter_patch_sha256": "758955694f4dcb156650f85ed65675dc16aac13d0f89fc6662cba73d71546628",
+  "host": {
+    "os": "Darwin",
+    "arch": "arm64",
+    "python": "3.13.1",
+    "torch": "2.15.0",
+    "pytest": "9.2.0",
+    "torch_version_hip": null,
+    "cuda_available": false
+  },
+  "passed": [
+    {
+      "name": "AITER host ownership tests",
+      "cwd": "aiter",
+      "command": "python -m pytest tests/test_graph_registration_lifetime.py -q",
+      "result": "3 passed in 0.85s",
+      "coverage": "Production C++ reference ledger compiled with c++ -std=c++17 -Wall -Wextra -Werror, 10000 retirement cycles; Python lease lifetime and peer begin failure. No HIP code compiled."
+    },
+    {
+      "name": "SGLang owner lifecycle tests",
+      "cwd": "sglang",
+      "command": "PYTHONPATH=python python -m pytest test/registered/unit/distributed/test_graph_registration.py -q",
+      "result": "5 passed in 3.58s",
+      "coverage": "Retirement ordering, aliased communicators, partial capture, both failed barrier phases, unsupported communicator."
+    },
+    {
+      "name": "Full graph backend CPU tests with isolated package import",
+      "cwd": "sglang",
+      "command": "PYTHONPATH=python python - <<'PY'\nimport sys, types\nfrom pathlib import Path\npkg = types.ModuleType('sglang.srt.model_executor.runner')\npkg.__path__ = [str(Path('python/sglang/srt/model_executor/runner').resolve())]\nsys.modules[pkg.__name__] = pkg\nimport pytest\nraise SystemExit(pytest.main(['test/registered/unit/model_executor/runner_backend/test_full_cuda_graph_backend.py', '-q']))\nPY",
+      "result": "6 passed in 4.01s",
+      "limitation": "Only eager runner package re-exports are bypassed. The real backend/ShapeKey implementations run with this existing test file's mocked graph/device operations. This does not verify normal full-package import or GPU capture."
+    },
+    {
+      "name": "Hot reload plugin CPU subset",
+      "cwd": "sglang",
+      "command": "PYTHONPATH=examples/plugins/forward_hot_reload python -m pytest examples/plugins/forward_hot_reload/tests --ignore=examples/plugins/forward_hot_reload/tests/test_e2e.py -k 'not every_rank_agrees_and_rolls_back_together and not a_rank_left_capturing_stops_the_engine' -q",
+      "result": "23 passed, 2 deselected in 1.00s"
+    },
+    {
+      "name": "Changed Python syntax and style",
+      "result": "12 SGLang Python files: isort, ruff format, ruff F401/F821/F823/UP037, parse passed. 5 AITER Python files: black, ruff check, parse passed. git diff --check passed in both repositories."
+    },
+    {
+      "name": "Companion patch reproducibility",
+      "result": "Forward application to an isolated index at the pinned AITER base passed; resulting tree exactly matches the local AITER commit."
+    }
+  ],
+  "incomplete": [
+    {
+      "name": "Normal full backend pytest import",
+      "result": "BLOCKED in this minimal Mac environment by missing partial_json_parser reached through eager runner imports. The isolated run above is not a replacement for cluster/CI import validation."
+    },
+    {
+      "name": "Two plugin CPU multiprocessing/Gloo tests",
+      "result": "NOT VERIFIED. An unrestricted plugin run did not finish on this Mac and its owned processes were terminated. The final subset explicitly deselects these two cases; no claim that the hang is pre-existing."
+    },
+    {
+      "name": "Graph-pool-borrow existing GPU suite",
+      "result": "NOT RUN. Its manually constructed backend fixture was updated for the new field."
+    },
+    {
+      "name": "HIP extension build",
+      "result": "NOT RUN: no ROCm compiler/GPU on this host."
+    },
+    {
+      "name": "Multi-GPU communication stress and fault injection",
+      "result": "NOT RUN: follow Gate 1 in README.md."
+    },
+    {
+      "name": "Model hot reload, rollback, accuracy and GPU memory plateau",
+      "result": "NOT RUN: follow Gate 2 in README.md."
+    },
+    {
+      "name": "Decode performance and production dispatch",
+      "result": "NOT RUN: follow Gate 3 in README.md."
+    },
+    {
+      "name": "GitHub CI",
+      "result": "No result inspected or claimed for this experimental branch."
+    }
+  ],
+  "remaining_limits": [
+    "Opt-in, full decode graphs, AITER gfx9 IPC backend; not general CUDA custom AR or gfx1250/VMM.",
+    "Finite capacity per simultaneously live generation; no guarantee of arbitrary graph count or arbitrary model size.",
+    "Existing TCPStore historical metadata keys and unrelated caches are not reclaimed by this patch.",
+    "No concurrent graph replay on a shared communicator; do not resume after retirement failure.",
+    "Shared unscoped IPC mappings remain communicator-owned; prefill/draft, other communication libraries and quantized/MHC fusion acceptance are out of scope."
+  ],
+  "bbuf_guidance_revision": "8f300ab0f491ad87c1175af195ed94c79a7a59f6"
+}

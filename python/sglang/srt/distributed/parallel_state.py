@@ -685,6 +685,7 @@ class GroupCoordinator:
         self,
         graph_capture_context: Optional[GraphCaptureContext] = None,
         stream=None,
+        graph_resources=None,
     ):
         if graph_capture_context is None:
             if stream is None:
@@ -695,7 +696,10 @@ class GroupCoordinator:
         # We don't need the context of custom quick allreduce because the ipc access
         # is already collected in init() and we can capture the quick allreduce directly.
         ca_comm = self.ca_comm
-        maybe_ca_context = nullcontext() if ca_comm is None else ca_comm.capture()
+        if graph_resources is not None:
+            maybe_ca_context = graph_resources.capture(ca_comm)
+        else:
+            maybe_ca_context = nullcontext() if ca_comm is None else ca_comm.capture()
 
         # ensure all initialization operations complete before attempting to
         # capture the graph on another stream
@@ -2438,7 +2442,7 @@ def get_mooncake_transfer_engine():
 
 
 @contextmanager
-def graph_capture(stream=None):
+def graph_capture(stream=None, *, graph_resources=None):
     """
     `graph_capture` is a context manager which should surround the code that
     is capturing the CUDA graph. Its main purpose is to ensure that the
@@ -2453,15 +2457,19 @@ def graph_capture(stream=None):
     from other kernels possibly launched on background in the default stream.
     """
     with (
-        get_tp_group().graph_capture(stream=stream) as context,
-        get_pp_group().graph_capture(context),
+        get_tp_group().graph_capture(
+            stream=stream, graph_resources=graph_resources
+        ) as context,
+        get_pp_group().graph_capture(context, graph_resources=graph_resources),
     ):
         with contextlib.ExitStack() as stack:
             seen = {id(_TP), id(_PP)}
             for group in (_DCP, _ATTN_TP, _SHARED_EXPERTS_TP, _MOE_EP, _MOE_TP):
                 if group is not None and id(group) not in seen:
                     seen.add(id(group))
-                    stack.enter_context(group.graph_capture(context))
+                    stack.enter_context(
+                        group.graph_capture(context, graph_resources=graph_resources)
+                    )
             yield context
 
 

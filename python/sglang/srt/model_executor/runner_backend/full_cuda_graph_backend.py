@@ -114,6 +114,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
         enable_memory_saver: bool = False,
         reuse_output_buffer: bool = False,
     ) -> None:
+        self._graph_registration_resources = None
         self._graphs: Dict[Any, torch.cuda.CUDAGraph] = {}
         self._outputs: Dict[Any, Any] = {}
         self._capture_inputs: Dict[Any, Any] = {}
@@ -128,6 +129,26 @@ class FullCudaGraphBackend(BaseGraphBackend):
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
         )
+
+    def graph_registration_resources(self):
+        from sglang.srt.distributed.graph_registration import GraphRegistrationResources
+
+        if (
+            self._memory_saver_adapter is not None
+            and self._memory_saver_adapter.enabled
+        ):
+            raise RuntimeError(
+                "graph registration lifetime does not support memory saver"
+            )
+        if get_foundry_adapter().enabled:
+            raise RuntimeError(
+                "graph registration lifetime does not support graph persistence"
+            )
+        if self._graph_registration_resources is None:
+            self._graph_registration_resources = GraphRegistrationResources(
+                self._device_module
+            )
+        return self._graph_registration_resources
 
     @contextmanager
     def capture_session(self, stream: torch.cuda.Stream):
@@ -201,6 +222,11 @@ class FullCudaGraphBackend(BaseGraphBackend):
         del warmup_output
 
         graph = torch.cuda.CUDAGraph()
+        if self._graph_registration_resources is not None:
+            # Keep failed/partially captured graphs reachable for explicit reset,
+            # including when an exception traceback retains this frame.
+            self._graphs[shape_key] = graph
+            self._capture_inputs[shape_key] = capture_inputs
 
         graph_ctx: Callable[..., AbstractContextManager]
         if (
@@ -239,6 +265,11 @@ class FullCudaGraphBackend(BaseGraphBackend):
         self._capture_inputs[shape_key] = capture_inputs
 
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
+        if (
+            self._graph_registration_resources is not None
+            and self._graph_registration_resources.retiring
+        ):
+            return False
         return shape_key in self._graphs
 
     @contextmanager
@@ -251,6 +282,13 @@ class FullCudaGraphBackend(BaseGraphBackend):
         static_forward_batch: ForwardBatch,
         **kwargs,
     ) -> Any:
+        if (
+            self._graph_registration_resources is not None
+            and self._graph_registration_resources.retiring
+        ):
+            raise RuntimeError(
+                "cannot replay graphs whose communication resources are retiring"
+            )
         with graph_pool_replay_scope():
             if not has_replay_hooks():
                 self._graphs[shape_key].replay()
@@ -264,8 +302,16 @@ class FullCudaGraphBackend(BaseGraphBackend):
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
-        for graph in self._graphs.values():
-            graph.reset()
+        def reset_graphs():
+            for graph in self._graphs.values():
+                graph.reset()
+
+        resources = self._graph_registration_resources
+        if resources is not None:
+            resources.retire(reset_graphs)
+            self._graph_registration_resources = None
+        else:
+            reset_graphs()
         self._graphs.clear()
         self._outputs.clear()
         self._capture_inputs.clear()

@@ -86,6 +86,7 @@ class TestGraphPoolBorrow(CustomTestCase):
     def test_graph_replay_fails_during_active_pool_borrow(self):
         graph = Mock()
         backend = object.__new__(FullCudaGraphBackend)
+        backend._graph_registration_resources = None
         backend._graphs = {"shape": graph}
         backend._outputs = {"shape": None}
         snapshot = [

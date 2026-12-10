@@ -1179,6 +1179,8 @@ class Envs:
     # DeepSeek-V4.1 DP attention + TP MoE decode on MI355X). Off by default; the
     # DeepSeek-V4.1 MI355X DP-attention recipe sets it.
     SGLANG_AITER_CAPTURE_COPY_IN = EnvBool(False)
+    # Experimental, requires the companion AITER gfx9 graph-registration API.
+    SGLANG_ENABLE_GRAPH_REGISTRATION_LIFETIME = EnvBool(False)
     # MAX_LEN DP gather of the MoE input on HIP: write the local rows straight into the
     # aiter all-gather's registered input pool with the pad rows zeroed (one kernel),
     # in place of masked_fill on the rows plus the all-gather's own copy-in.

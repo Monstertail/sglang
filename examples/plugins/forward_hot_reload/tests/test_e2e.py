@@ -231,6 +231,7 @@ class TestPluginEndToEnd(unittest.TestCase):
         from sglang_forward_hot_reload import hot_reload_forward, restore_forward
 
         free = []
+        registration_baseline = None
         for cycle in range(CYCLES):
             row = {"cycle": cycle}
             started = time.perf_counter()
@@ -248,7 +249,26 @@ class TestPluginEndToEnd(unittest.TestCase):
             row["to_other_s"] = round(time.perf_counter() - started, 2)
             self.assertServesBaseline()
             started = time.perf_counter()
-            self.assertEqual(restore_forward(self.engine)["active"], "original")
+            restored = restore_forward(self.engine)
+            self.assertEqual(restored["active"], "original")
+            from sglang.srt.environ import envs
+
+            if envs.SGLANG_ENABLE_GRAPH_REGISTRATION_LIFETIME.get():
+                self.assertEqual(restored["custom_ar_capture"], "graph_owned")
+            if restored["custom_ar_capture"] == "graph_owned":
+                stats = restored["custom_ar_resources"]
+                self.assertTrue(stats and all(stats), "custom AR was not exercised")
+                signature = [
+                    [(c["generations"], c["slots"]) for c in rank] for rank in stats
+                ]
+                self.assertTrue(
+                    any(c["slots"] > 0 for rank in stats for c in rank),
+                    "no direct graph registration was exercised",
+                )
+                if registration_baseline is None:
+                    registration_baseline = signature
+                self.assertEqual(signature, registration_baseline)
+                row["custom_ar_resources"] = stats
             row["restore_s"] = round(time.perf_counter() - started, 2)
             self.assertServesBaseline()
             free.append(_free_bytes(self.engine))

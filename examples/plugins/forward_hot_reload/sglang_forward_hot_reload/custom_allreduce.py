@@ -10,6 +10,10 @@ all-reduce communicator while it runs, so captured collectives copy their input
 into the buffer exchanged at init, which takes no row and registers no IPC
 handle. SGLANG_FORWARD_HOT_RELOAD_REGISTERED_CUSTOM_AR=1 keeps the registered
 capture.
+
+The experimental SGLANG_ENABLE_GRAPH_REGISTRATION_LIFETIME=1 core path instead
+owns registrations with the decode graphs and releases them explicitly. In that
+mode this plugin preserves every communicator's existing capture policy.
 """
 
 import contextlib
@@ -35,12 +39,25 @@ def _comms() -> list:
     return comms
 
 
+def graph_lifetime_enabled() -> bool:
+    # Keep the standalone example importable without installing SGLang. A real
+    # worker has loaded environ while constructing its communicators/runners.
+    environ = sys.modules.get("sglang.srt.environ")
+    return (
+        environ is not None
+        and environ.envs.SGLANG_ENABLE_GRAPH_REGISTRATION_LIFETIME.get()
+    )
+
+
 def capture_mode() -> str | None:
     """How a recapture captures custom all-reduce: "copy_in", "registered", or
-    None without custom all-reduce."""
+    "graph_owned" with explicit lifetime management, or None without custom all-reduce.
+    """
     comms = _comms()
     if not comms:
         return None
+    if graph_lifetime_enabled():
+        return "graph_owned"
     if os.environ.get(REGISTERED_OPT_IN) == "1":
         return "registered"
     if all(hasattr(comm, "enable_register_for_capturing") for comm in comms):
@@ -48,9 +65,20 @@ def capture_mode() -> str | None:
     return "registered"
 
 
+def resource_stats() -> list[dict]:
+    if not graph_lifetime_enabled():
+        return []
+    return [comm.graph_registration_stats() for comm in _comms()]
+
+
 @contextlib.contextmanager
 def copy_in():
     """Capture custom all-reduce through its init-time input buffer while open."""
+    if graph_lifetime_enabled():
+        # Core graph ownership keeps the backend's original per-op path. In
+        # particular it does not turn correctness-required copy-in back on/off.
+        yield
+        return
     comms = []
     if os.environ.get(REGISTERED_OPT_IN) != "1":
         comms = [c for c in _comms() if hasattr(c, "enable_register_for_capturing")]

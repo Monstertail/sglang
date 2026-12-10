@@ -75,6 +75,22 @@ class TestCustomAllreduceCapture(unittest.TestCase):
         self.assertEqual(mode, "registered")
         self.assertFalse(hasattr(other, "enable_register_for_capturing"))
 
+    def test_graph_owned_keeps_each_communicators_original_policy(self):
+        direct, staged = Comm(), Comm()
+        staged.enable_register_for_capturing = False
+        with (
+            patch.dict(sys.modules, groups(direct, staged)),
+            patch.object(car, "graph_lifetime_enabled", return_value=True),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                with car.copy_in():
+                    self.assertTrue(direct.enable_register_for_capturing)
+                    self.assertFalse(staged.enable_register_for_capturing)
+                    raise RuntimeError("failed")
+            self.assertEqual(car.capture_mode(), "graph_owned")
+            self.assertTrue(direct.enable_register_for_capturing)
+            self.assertFalse(staged.enable_register_for_capturing)
+
     def test_no_sglang(self):
         with patch.dict(sys.modules, {"sglang.srt.distributed.parallel_state": None}):
             self.assertEqual(car.capture_mode(), None)
