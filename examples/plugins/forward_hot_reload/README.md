@@ -2,7 +2,9 @@
 
 This is an opt-in SGLang plugin that replaces a **trusted** candidate's model `forward` in an **idle** warm engine, recaptures the decode GPU graphs, measures the candidate, and restores the original implementation without restarting or reloading the model weights.
 
-The same plugin can [change the waiting-queue ranking policy](#scheduling-trials-on-an-idle-engine) while keeping the engine and model alive.
+The same plugin can [change the waiting-queue ranking policy](#scheduling-trials-on-an-idle-engine) or [replace the scheduler event loop](#replacing-the-scheduler-event-loop) while keeping the engine and model alive.
+
+![Control RPCs, reload targets and event loop recovery](roadmap.svg)
 
 The plugin is primarily for **kernel-agent development and full-model evaluation**. It does **not** accelerate the inference kernels or permit arbitrary untrusted GPU code to run in a production server.
 
@@ -81,6 +83,60 @@ python -m pytest -qs examples/plugins/forward_hot_reload/tests/test_schedule_e2e
 ```
 
 The test uses SmolLM2-135M by default. For TP2, set `SGLANG_FORWARD_HOT_RELOAD_TEST_TP=2` and point `SGLANG_FORWARD_HOT_RELOAD_TEST_MODEL` at a CPU model with a compatible head count. One running slot makes completion order observable. Each cycle checks shortest-first, longest-first and restore against the same per-request greedy token IDs. The timings cover the three successful control calls per cycle, including RPC and file I/O.
+
+## Replacing the scheduler event loop
+
+Enable this separately **before launching the engine**. The normal plugin only hooks control RPCs. Loop reload also wraps `dispatch_event_loop` and `Scheduler.ingest_requests`, adding a check at each input poll.
+
+```bash
+export SGLANG_FORWARD_HOT_RELOAD=1
+export SGLANG_EVENT_LOOP_HOT_RELOAD=1
+```
+
+Start from the exact method on the installed SGLang revision. For an engine launched with `disable_overlap_schedule=True`, export the normal loop. Use `Scheduler.event_loop_overlap` for an engine running the overlap loop.
+
+```python
+import inspect
+import textwrap
+from pathlib import Path
+
+from sglang.srt.managers.scheduler import Scheduler
+
+source = inspect.getsource(Scheduler.event_loop_normal)
+Path("loop.py").write_text(textwrap.dedent(source))
+```
+
+Edit the body in `loop.py`. The file must contain a single `def event_loop_normal(self)` or `def event_loop_overlap(self)` matching the active loop. It runs with the scheduler module's globals and the original grad mode. Preserve the input poll, shutdown checks, invariants, and any overlap result handling. Keep setup before the first `self.ingest_requests()` local and reversible. A candidate must never block there, enter its own collectives, suppress loop unwinding or consume inputs another way.
+
+```python
+from sglang_forward_hot_reload import hot_reload_event_loop, restore_event_loop
+
+report = hot_reload_event_loop(engine, "loop.py")
+try:
+    print(report["pid"], report["generation"], report["active"])
+    # Replay a fixed workload here.
+finally:
+    restore_event_loop(engine)
+```
+
+1. The scheduler defers the RPC reply through the end of the input batch. All ranks check idleness, pending results, source digest and the selected loop before leaving the old frame. A refusal preserves the current frame and KV cache. The public helper retries busy refusals for up to ten seconds.
+2. The plugin unwinds the old loop, calls the existing `flush_cache()` and re-dispatches on the same scheduler stream. The new loop starts with fresh local variables. The scheduler, model and weights stay alive.
+3. At the first input poll, each rank votes **before receiving more work**. Success advances the generation and releases the reply. An entry failure or early return sends every rank back through the previous body before returning an error. The KV cache stays cold. Restore always re-enters the original loop.
+4. The five-second Python deadline on build and entry cannot interrupt a blocked native operation. Cache reset or recovery failure stops the engine. Once input consumption begins, errors propagate to the scheduler because replay could duplicate work. The plugin cannot undo arbitrary side effects or protect against divergent candidate behavior.
+
+This prototype targets a private Python Engine with single-node TP and the normal or overlap loop. It excludes PP, DP, CP, disaggregated serving, PD role switching, MLX overlap and Rust ingress. It replaces one Python method. Changes to shared forward helpers, model state, graph captures and worker lifetimes require separate coordination.
+
+### CPU event loop test
+
+In the CPU environment described above, run both loop variants with the additional flag.
+
+```bash
+SGLANG_USE_CPU_ENGINE=1 SGLANG_FORWARD_HOT_RELOAD=1 SGLANG_PLUGINS=forward_hot_reload \
+SGLANG_EVENT_LOOP_HOT_RELOAD=1 SGLANG_FORWARD_HOT_RELOAD_TEST_CYCLES=20 \
+python -m pytest -qs examples/plugins/forward_hot_reload/tests/test_schedule_e2e.py -k event_loop
+```
+
+The test edits the complete loop body on disk, writes per-rank entry and exit traces and checks each trace when the RPC returns. A 256-token stream exercises busy refusal. Warm prefix hits distinguish a rejected build from a switch that flushed KV. A failure on the last rank checks coordinated recovery. Reported switch times include file I/O, loop tracing, KV flush and the first-poll vote.
 
 ## Forward safety and limitations
 

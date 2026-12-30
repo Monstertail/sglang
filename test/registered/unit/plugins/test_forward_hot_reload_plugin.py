@@ -296,7 +296,9 @@ class TestForwardHotReloadPlugin(CustomTestCase):
             )
             plugin.hot_reload_schedule(Engine(), str(path))
             plugin.restore_schedule(Engine())
-        self.assertEqual(len(sent), 5)
+            plugin.hot_reload_event_loop(Engine(), str(path))
+            plugin.restore_event_loop(Engine())
+        self.assertEqual(len(sent), 7)
         for request in sent:
             self.assertEqual(msgpack_decode(msgpack_encode(request)), request)
 

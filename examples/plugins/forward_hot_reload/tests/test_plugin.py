@@ -75,6 +75,7 @@ class TestRegistration(unittest.TestCase):
             patch.dict(sys.modules, mods),
             patch.dict(os.environ, {plugin.ENABLE_ENV: "1"}),
         ):
+            os.environ.pop(plugin.LOOP_ENV, None)
             plugin._registered = False
             plugin.register()
             plugin.register()
@@ -237,6 +238,8 @@ class TestPublicHelpers(unittest.TestCase):
             p.write_bytes(b"def make_forward(original):\n    return original\n")
             plugin.hot_reload_forward(engine, str(p))
             plugin.hot_reload_schedule(engine, str(p))
+            plugin.hot_reload_event_loop(engine, str(p))
+        plugin.restore_event_loop(engine)
         plugin.restore_schedule(engine)
         plugin.restore_forward(engine)
         plugin.set_recapture_shapes(engine, decode_bs=(8, 1), prefill_tokens=(256,))

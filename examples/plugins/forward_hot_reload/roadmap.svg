@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1248" height="880" viewBox="0 0 1248 880" role="img" aria-labelledby="title desc">
+  <title id="title">SGLang hot reload through the plugin</title>
+  <desc id="desc">A trusted candidate reaches each scheduler through a control RPC. The plugin can change a ranker, a whole scheduler loop, or model forward. A loop switch completes only when every rank reaches its first input poll. Weight and layout changes require an engine restart.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; fill: #142644 }
+      .heading { font-size: 23px; font-weight: 700 }
+      .section { font-size: 21px; font-weight: 700 }
+      .label { font-size: 19px; font-weight: 650 }
+      .note { font-size: 17px; fill: #455771 }
+      .code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size: 16px }
+      .tag { font-size: 14px; font-weight: 700; letter-spacing: 1px }
+      .panel { fill: white; stroke: #c4cedd; stroke-width: 1.6 }
+      .box { stroke-width: 1.6 }
+      .neutral { fill: #f6f8fb; stroke: #93a2b6 }
+      .plugin { fill: #f1eeff; stroke: #7963d3 }
+      .runtime { fill: #eaf3ff; stroke: #508bdd }
+      .forward { fill: #e7f7f0; stroke: #3b9978 }
+      .restart { fill: #fff4df; stroke: #ce9235 }
+      .violet { fill: #5035af }
+      .blue { fill: #194f9c }
+      .green { fill: #08664d }
+      .amber { fill: #885005 }
+      .line { fill: none; stroke: #65758c; stroke-width: 2; marker-end: url(#arrow) }
+      .divider { stroke: #c4cedd; stroke-width: 1.2 }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M0 0 10 5 0 10Z" fill="#65758c"/>
+    </marker>
+  </defs>
+  <rect width="1248" height="880" fill="white"/>
+  <text x="24" y="39" class="heading">SGLang hot reload</text>
+  <text x="1224" y="38" class="note" text-anchor="end">Plugin control path · one engine · single-node tensor parallelism</text>
+
+  <!-- A control call is already broadcast to all participating ranks. -->
+  <rect x="22" y="62" width="1204" height="149" rx="16" class="panel"/>
+  <text x="44" y="97" class="section">How a candidate reaches each rank</text>
+  <g class="box">
+    <rect x="44" y="114" width="258" height="76" rx="11" class="neutral"/>
+    <rect x="342" y="114" width="258" height="76" rx="11" class="plugin"/>
+    <rect x="640" y="114" width="258" height="76" rx="11" class="runtime"/>
+    <rect x="938" y="114" width="266" height="76" rx="11" class="plugin"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="173" y="145" class="label">Agent or developer</text>
+    <text x="173" y="171" class="note">Trusted Python source</text>
+    <text x="471" y="145" class="label violet">Plugin helper</text>
+    <text x="471" y="171" class="note">Pin the source digest</text>
+    <text x="769" y="145" class="label blue">Engine</text>
+    <text x="769" y="171" class="code blue">collective_rpc</text>
+    <text x="1071" y="145" class="label violet">Scheduler RPC hook</text>
+    <text x="1071" y="171" class="code violet">handle_rpc_request</text>
+  </g>
+  <path class="line" d="M304 152H337"/>
+  <path class="line" d="M602 152H635"/>
+  <path class="line" d="M900 152H933"/>
+  <path class="line" d="M1071 211V241"/>
+
+  <!-- The affected state determines how much work a switch requires. -->
+  <rect x="22" y="246" width="1204" height="336" rx="16" class="panel"/>
+  <text x="44" y="281" class="section">What gets reloaded</text>
+  <text x="365" y="280" class="tag note">ACTION</text>
+  <text x="848" y="280" class="tag note">ENGINE STATE</text>
+  <g class="box">
+    <rect x="44" y="299" width="1160" height="56" rx="10" class="runtime"/>
+    <rect x="44" y="367" width="1160" height="56" rx="10" class="runtime"/>
+    <rect x="44" y="435" width="1160" height="56" rx="10" class="forward"/>
+    <rect x="44" y="503" width="1160" height="56" rx="10" class="restart"/>
+  </g>
+  <path class="divider" d="M342 311v32m0 36v32m0 36v32m0 36v32M825 311v32m0 36v32m0 36v32m0 36v32"/>
+  <g class="label">
+    <text x="64" y="334" class="blue">Queue policy</text>
+    <text x="64" y="402" class="blue">Scheduler event loop</text>
+    <text x="64" y="470" class="green">Model forward</text>
+    <text x="64" y="538" class="amber">Weights or layout</text>
+  </g>
+  <g font-size="18">
+    <text x="365" y="333">Replace the waiting-queue ranker</text>
+    <text x="365" y="401">Exit the old loop and run the new code</text>
+    <text x="365" y="469">Bind the candidate on every TP rank</text>
+    <text x="365" y="537">Restart the engine or its workers</text>
+    <text x="848" y="333">Keep KV and graphs intact</text>
+    <text x="848" y="401">Flush KV and rebuild loop locals</text>
+    <text x="848" y="469">Flush KV and recapture graphs</text>
+    <text x="848" y="537" class="amber">Outside the plugin’s live path</text>
+  </g>
+  <path class="line" d="M1205 395H1236V599H1071V613"/>
+
+  <!-- The RPC is intentionally acknowledged only at the new loop's first poll. -->
+  <rect x="22" y="618" width="1204" height="240" rx="16" class="panel"/>
+  <text x="44" y="654" class="section">Inside a scheduler loop switch</text>
+  <text x="1204" y="654" text-anchor="end" class="note">Same rank processes and model weights</text>
+  <g class="box">
+    <rect x="44" y="675" width="208" height="78" rx="11" class="plugin"/>
+    <rect x="282" y="675" width="208" height="78" rx="11" class="plugin"/>
+    <rect x="520" y="675" width="208" height="78" rx="11" class="runtime"/>
+    <rect x="758" y="675" width="208" height="78" rx="11" class="runtime"/>
+    <rect x="996" y="675" width="208" height="78" rx="11" class="plugin"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="148" y="707" class="label violet">Defer reply</text>
+    <text x="148" y="734" class="note">Finish input dispatch</text>
+    <text x="386" y="707" class="label violet">Prepare</text>
+    <text x="386" y="734" class="note">Check idle state</text>
+    <text x="624" y="707" class="label blue">Exit and flush</text>
+    <text x="624" y="734" class="note">Discard the old frame</text>
+    <text x="862" y="707" class="label blue">Re-enter</text>
+    <text x="862" y="734" class="note">Reach the first poll</text>
+    <text x="1100" y="707" class="label violet">Reply</text>
+    <text x="1100" y="734" class="note">All ranks are ready</text>
+  </g>
+  <path class="line" d="M254 714H277"/>
+  <path class="line" d="M492 714H515"/>
+  <path class="line" d="M730 714H753"/>
+  <path class="line" d="M968 714H991"/>
+  <path class="divider" d="M44 774H1204"/>
+  <g font-size="17">
+    <text x="46" y="805" class="label violet">Before exit</text>
+    <text x="240" y="805">If the engine is busy or validation fails, the old loop and warm KV cache stay in place.</text>
+    <text x="46" y="834" class="label blue">On entry failure</text>
+    <text x="240" y="834">Every rank re-enters the previous loop before the caller receives an error.</text>
+  </g>
+</svg>

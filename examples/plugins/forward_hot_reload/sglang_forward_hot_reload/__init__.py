@@ -1,8 +1,7 @@
 """Plugin-first forward and scheduling hot reload for SGLang (no modifications to Core).
 
 This plugin intercepts control RPCs for trusted local experiments. Forward
-changes can require graph recapture. A scheduling trial only changes the
-waiting-queue ranker.
+changes can require graph recapture. Event loop supervision needs a separate opt-in.
 """
 
 from __future__ import annotations
@@ -16,6 +15,7 @@ import time
 from pathlib import Path
 
 ENABLE_ENV = "SGLANG_FORWARD_HOT_RELOAD"
+LOOP_ENV = "SGLANG_EVENT_LOOP_HOT_RELOAD"
 BUSY_REFUSAL = "the engine is serving requests"
 BUSY_WAIT_S = 10.0
 # Namespace our control RPCs to avoid collisions with built-in weight-update RPCs.
@@ -28,7 +28,8 @@ SCHEDULE_RPCS = {
     "plugin_hot_reload_schedule": "hot_reload_schedule",
     "plugin_restore_schedule": "restore_schedule",
 }
-RPCS = (*FORWARD_RPCS, *SCHEDULE_RPCS)
+LOOP_RPCS = ("plugin_hot_reload_event_loop", "plugin_restore_event_loop")
+RPCS = (*FORWARD_RPCS, *SCHEDULE_RPCS, *LOOP_RPCS)
 HOOK_TARGET = "sglang.srt.managers.scheduler.Scheduler.handle_rpc_request"
 
 logger = logging.getLogger(__name__)
@@ -38,9 +39,7 @@ _registered = False
 def register() -> None:
     """SGLang ``sglang.srt.plugins`` entry point, called before serving.
 
-    Use SGLang's first-class HookRegistry rather than monkey-patching a
-    Scheduler attribute. The hook is only on *control RPC dispatch*, never on
-    the hot request/forward/scheduling path.
+    Only the additional loop opt-in wraps dispatch and request ingestion.
     """
     global _registered
     if os.environ.get(ENABLE_ENV) != "1" or _registered:
@@ -48,6 +47,14 @@ def register() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(HOOK_TARGET, _rpc_hook, HookType.AROUND)
+    if os.environ.get(LOOP_ENV) == "1":
+        from .event_loop import ingest, supervise
+
+        base = "sglang.srt.managers.scheduler"
+        HookRegistry.register(f"{base}.dispatch_event_loop", supervise, HookType.AROUND)
+        HookRegistry.register(
+            f"{base}.Scheduler.ingest_requests", ingest, HookType.AROUND
+        )
     _registered = True
 
 
@@ -62,13 +69,26 @@ def _rpc_hook(original, scheduler, recv_req):
     schedule = recv_req.method in SCHEDULE_RPCS
     handlers = SCHEDULE_RPCS if schedule else FORWARD_RPCS
     handler_name = handlers.get(recv_req.method)
-    if handler_name is None:
+    if handler_name is None and recv_req.method not in LOOP_RPCS:
         return original(scheduler, recv_req)
 
     # Import lazily: registration is early and must not import Scheduler or
     # ModelRunner while SGLang is still loading its worker modules.
     from sglang.srt.managers import scheduler as scheduler_module
     from sglang.srt.managers.io_struct import RpcReqOutput
+
+    if recv_req.method in LOOP_RPCS:
+        slot = getattr(scheduler, "_plugin_loop", None)
+        if slot is None:
+            return RpcReqOutput(
+                success=False,
+                message=f"requires {LOOP_ENV}=1 and single-node TP normal or overlap scheduling",
+            )
+        if slot.pending is not None:
+            return RpcReqOutput(success=False, message="another loop change is pending")
+        # As for deferred cache flushes, reply later via send_control_output.
+        slot.pending = recv_req
+        return None
 
     error = None
     try:
@@ -112,6 +132,19 @@ def _call(engine, method: str, **kwargs) -> dict:
                 return json.loads((Path(status) / "rank-0.json").read_text())
         time.sleep(delay)
         delay = min(2 * delay, 1.0)
+
+
+def hot_reload_event_loop(engine, path: str, sha256: str | None = None) -> dict:
+    """Replace the selected scheduler loop and wait for every rank to re-enter."""
+    path = os.path.realpath(path)
+    if sha256 is None:
+        sha256 = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return _call(engine, "plugin_hot_reload_event_loop", path=path, sha256=sha256)
+
+
+def restore_event_loop(engine) -> dict:
+    """Re-enter the original engine loop after an idle KV flush."""
+    return _call(engine, "plugin_restore_event_loop")
 
 
 def hot_reload_schedule(engine, path: str, sha256: str | None = None) -> dict:
