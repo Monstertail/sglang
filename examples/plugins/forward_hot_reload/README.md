@@ -1,6 +1,8 @@
-# Forward Hot Reload — Plugin-first implementation
+# Forward and scheduling hot reload
 
 This is an opt-in SGLang plugin that replaces a **trusted** candidate's model `forward` in an **idle** warm engine, recaptures the decode GPU graphs, measures the candidate, and restores the original implementation without restarting or reloading the model weights.
+
+The same plugin can [change the waiting-queue ranking policy](#scheduling-trials-on-an-idle-engine) while keeping the engine and model alive.
 
 The plugin is primarily for **kernel-agent development and full-model evaluation**. It does **not** accelerate the inference kernels or permit arbitrary untrusted GPU code to run in a production server.
 
@@ -8,7 +10,7 @@ The plugin is primarily for **kernel-agent development and full-model evaluation
 
 The earlier plugin monkey-patched new methods onto `Scheduler` and assumed `Scheduler.handle_rpc_request` dynamically looked them up. That stopped working after upstream SGLang moved to an allowlisted `RPC_METHODS` routed through `weight_updater`.
 
-The refactored plugin uses SGLang's existing `HookRegistry` (`HookType.AROUND`) to intercept **only** the two namespaced control RPCs `plugin_forward_hot_reload` and `plugin_restore_forward`. All other RPC requests are immediately delegated to the original Scheduler handler. No normal scheduling or model-forward hot path is hooked, and **no SGLang Core file is modified**.
+The plugin uses SGLang's existing `HookRegistry` (`HookType.AROUND`) on `Scheduler.handle_rpc_request` for forward reload, recapture shape selection, scheduling trials and restore. It delegates unrelated RPCs to the original handler. The scheduler calls the selected ranker through its existing `SchedulePlanner`. No SGLang Core file is modified.
 
 The plugin reuses upstream `ModelRunner.recapture_decode_cuda_graph()`; it does not introduce its own graph capture algorithm. The candidate loader, TP checks, state guard, and rollback remain in the existing `forward_hot_reload.py` module.
 
@@ -35,7 +37,52 @@ finally:
 
 The candidate file must implement `make_forward(original_forward)` returning a callable with the same effective signature and semantics. Source bytes are pinned by SHA256; loading a candidate is an explicitly trusted-code operation.
 
-## Safety and limitations
+## Scheduling trials on an idle engine
+
+Use the same installation and opt-in flag to test a new waiting-queue order.
+For example, save this as `short.py` to admit shorter prompts first.
+
+```python
+def score(request):
+    return request.prompt_tokens
+```
+
+With an idle `sgl.Engine` launched with `schedule_policy="fcfs"`, try the
+candidate on one batch and restore the exact original ranker.
+
+```python
+from sglang_forward_hot_reload import hot_reload_schedule, restore_schedule
+
+hot_reload_schedule(engine, "short.py")
+try:
+    outputs = engine.generate(
+        input_ids=[[11, 12, 13], [14, 15, 16, 17, 18], [31, 32]],
+        sampling_params={"temperature": 0, "max_new_tokens": 4},
+    )
+finally:
+    report = restore_schedule(engine)
+print(report)
+```
+
+- Return a finite Python `int` or `float`. Lower scores go first and ties keep the current queue order. The immutable input has `prompt_tokens`, `output_tokens`, `max_new_tokens`, `waited_tokens` (processed tokens since arrival) and `matched_tokens` (only with HRRN). Use a deterministic, side-effect-free function. Source runs as trusted Python on every scheduler, with no sandbox or cleanup of arbitrary side effects.
+- Supports single-node TP, FCFS or HRRN with prefix matching enabled for HRRN, and no priority scheduling, DP, CP, PP or disaggregated serving. The planner retains its existing prefix matching, duplicate deferral and long-queue fallback. A switch leaves KV and graphs alone. Control cache warmth explicitly when comparing trials.
+- The RPC checks idleness and candidate SHA-256 on all ranks before publishing anything. A rejected load preserves the current ranker. Another successful load replaces the current trial. Restore always goes back to the engine's initial ranker.
+- A trial sorts a copy. With TP greater than one, each multi-request sort adds a CPU collective to compare request order across ranks. A scoring exception, invalid score or disagreement disables scoring until the next swap. The original ranker handles that pass and subsequent passes. Earlier decisions stand.
+- On replacement or restore, `previous` identifies the retired candidate. Its `calls` counts attempted multi-request sorts, `reordered` counts changes to the input order, and `failed` identifies a disabled trial. `pid` is the reporting scheduler's PID. Discard measurements if `failed` is true or `calls` is zero.
+
+### Real CPU Engine test
+
+With the plugin installed in a CPU-capable SGLang environment, run from the repository root.
+
+```bash
+SGLANG_USE_CPU_ENGINE=1 SGLANG_FORWARD_HOT_RELOAD=1 SGLANG_PLUGINS=forward_hot_reload \
+SGLANG_FORWARD_HOT_RELOAD_TEST_CYCLES=20 \
+python -m pytest -qs examples/plugins/forward_hot_reload/tests/test_schedule_e2e.py
+```
+
+The test uses SmolLM2-135M by default. For TP2, set `SGLANG_FORWARD_HOT_RELOAD_TEST_TP=2` and point `SGLANG_FORWARD_HOT_RELOAD_TEST_MODEL` at a CPU model with a compatible head count. One running slot makes completion order observable. Each cycle checks shortest-first, longest-first and restore against the same per-request greedy token IDs. The timings cover the three successful control calls per cycle, including RPC and file I/O.
+
+## Forward safety and limitations
 
 - Opt-in only (`SGLANG_FORWARD_HOT_RELOAD=1`). **Never** expose this as an unauthenticated public HTTP endpoint.
 - Tested baseline and supported scope: one engine, TP-only on the same node, eager prefill, fully idle Scheduler. Ranks agree within their TP group only, so more than one DP rank (`--dp-size` replicas or DP attention) and PP are refused; other parallel modes require explicit validation. A call made while the Scheduler still counts a request that has just returned waits up to 10 s for it to go idle.

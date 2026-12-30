@@ -1,11 +1,8 @@
-"""Plugin-first hot forward reload for SGLang (no modifications to Core).
+"""Plugin-first forward and scheduling hot reload for SGLang (no modifications to Core).
 
-Only control RPCs for trusted, local kernel-evaluation jobs are intercepted.
-Normal scheduler RPCs are forwarded without modification. The engine process,
-model weights, and KV allocators remain alive while decode graphs are recaptured.
-
-Install alongside the original ``forward_hot_reload.py`` and
-``process_state_guard.py`` from the ``forward-hot-reload-plugin`` branch.
+This plugin intercepts control RPCs for trusted local experiments. Forward
+changes can require graph recapture. A scheduling trial only changes the
+waiting-queue ranker.
 """
 
 from __future__ import annotations
@@ -22,12 +19,16 @@ ENABLE_ENV = "SGLANG_FORWARD_HOT_RELOAD"
 BUSY_REFUSAL = "the engine is serving requests"
 BUSY_WAIT_S = 10.0
 # Namespace our control RPCs to avoid collisions with built-in weight-update RPCs.
-RPC_METHOD_TO_HANDLER = {
+FORWARD_RPCS = {
     "plugin_forward_hot_reload": "hot_reload_forward",
     "plugin_restore_forward": "restore_forward",
     "plugin_set_recapture_shapes": "set_recapture_shapes",
 }
-RPCS = tuple(RPC_METHOD_TO_HANDLER)
+SCHEDULE_RPCS = {
+    "plugin_hot_reload_schedule": "hot_reload_schedule",
+    "plugin_restore_schedule": "restore_schedule",
+}
+RPCS = (*FORWARD_RPCS, *SCHEDULE_RPCS)
 HOOK_TARGET = "sglang.srt.managers.scheduler.Scheduler.handle_rpc_request"
 
 logger = logging.getLogger(__name__)
@@ -58,7 +59,9 @@ def _rpc_hook(original, scheduler, recv_req):
     ``RpcReqOutput``. Do not catch BaseException: fail-stop on an unrecoverable
     graph/rollback failure is intentional.
     """
-    handler_name = RPC_METHOD_TO_HANDLER.get(recv_req.method)
+    schedule = recv_req.method in SCHEDULE_RPCS
+    handlers = SCHEDULE_RPCS if schedule else FORWARD_RPCS
+    handler_name = handlers.get(recv_req.method)
     if handler_name is None:
         return original(scheduler, recv_req)
 
@@ -67,13 +70,14 @@ def _rpc_hook(original, scheduler, recv_req):
     from sglang.srt.managers import scheduler as scheduler_module
     from sglang.srt.managers.io_struct import RpcReqOutput
 
-    from . import forward_hot_reload
-
     error = None
     try:
-        getattr(forward_hot_reload, handler_name)(
-            scheduler, **(recv_req.parameters or {})
-        )
+        if schedule:
+            from . import schedule_hot_reload as module
+        else:
+            from . import forward_hot_reload as module
+
+        getattr(module, handler_name)(scheduler, **(recv_req.parameters or {}))
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
         logger.error("Hot reload plugin RPC %s failed: %s", recv_req.method, error)
@@ -108,6 +112,19 @@ def _call(engine, method: str, **kwargs) -> dict:
                 return json.loads((Path(status) / "rank-0.json").read_text())
         time.sleep(delay)
         delay = min(2 * delay, 1.0)
+
+
+def hot_reload_schedule(engine, path: str, sha256: str | None = None) -> dict:
+    """Install a trusted score(request) on an idle engine's waiting queue."""
+    path = os.path.realpath(path)
+    if sha256 is None:
+        sha256 = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return _call(engine, "plugin_hot_reload_schedule", path=path, sha256=sha256)
+
+
+def restore_schedule(engine) -> dict:
+    """Restore the original ranker and report the retiring trial's counters."""
+    return _call(engine, "plugin_restore_schedule")
 
 
 def hot_reload_forward(

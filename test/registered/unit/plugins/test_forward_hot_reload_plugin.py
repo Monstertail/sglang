@@ -28,11 +28,15 @@ from sglang.test.test_utils import CustomTestCase, fork_ranks, maybe_stub_sgl_ke
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
     RpcReqInput,
     RpcReqOutput,
     msgpack_decode,
     msgpack_encode,
+)
+from sglang.srt.managers.schedule_policies.rankers.cache_agnostic import (  # noqa: E402
+    FcfsRanker,
 )
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.model_executor.model_runner import ModelRunner  # noqa: E402
@@ -131,6 +135,9 @@ def _tp_rank(rank: int, directory: str):
                 attn_dp_size=1,
                 num_dp_ranks=1,
                 pp_size=1,
+                nnodes=1,
+                attn_cp_size=1,
+                dcp_size=1,
                 tp_group=tp_group,
             ),
             # The plugin synchronizes the device around a recapture; CPU CI has none.
@@ -193,6 +200,40 @@ def _refused_reloads(rank: int, directory: str) -> None:
         assert graph.replay() == 7
 
 
+def _schedule_trial(rank: int, directory: str) -> None:
+    with _tp_rank(rank=rank, directory=directory) as (scheduler, _):
+        scheduler.disaggregation_mode = DisaggregationMode.NULL
+        scheduler.schedule_policy = "fcfs"
+        scheduler.enable_priority_scheduling = False
+        original = FcfsRanker()
+        scheduler.schedule_planner = planner = SimpleNamespace(ranker=original)
+        candidate = _candidate(directory)
+
+        def reload(**kwargs):
+            return _rpc(scheduler, "plugin_hot_reload_schedule", **candidate, **kwargs)
+
+        scheduler.is_fully_idle.return_value = rank == 0
+        out = reload()
+        assert not out.success and "serving requests" in out.message, out.message
+        assert planner.ranker is original
+
+        scheduler.is_fully_idle.return_value = True
+        out = reload()
+        assert out.success, out.message
+        trial = planner.ranker
+        assert trial is not original
+
+        # Rank 0 can write its report but rank 1 cannot. Neither may commit.
+        dest = Path(directory) / "missing" if rank else Path(directory)
+        out = reload(status_dir=str(dest))
+        assert not out.success and "FileNotFoundError" in out.message, out.message
+        assert planner.ranker is trial
+
+        out = _rpc(scheduler, "plugin_restore_schedule")
+        assert out.success, out.message
+        assert planner.ranker is original
+
+
 def _recapture_shapes(rank: int, directory: str) -> None:
     config = SimpleNamespace(decode=SimpleNamespace(bs=[1, 2]))
     with (
@@ -208,9 +249,9 @@ def _recapture_shapes(rank: int, directory: str) -> None:
 
 
 class TestForwardHotReloadPlugin(CustomTestCase):
-    def _run_on_two_ranks(self, body) -> None:
+    def _run_on_two_ranks(self, body, source=CANDIDATE) -> None:
         with TemporaryDirectory() as directory, _plugin_loaded():
-            (Path(directory) / "candidate.py").write_text(CANDIDATE)
+            (Path(directory) / "candidate.py").write_text(source)
             fork_ranks(body, args=(directory,), nprocs=2)
 
     def test_reload_and_restore_switch_the_forward_on_every_rank(self):
@@ -228,6 +269,10 @@ class TestForwardHotReloadPlugin(CustomTestCase):
         Scheduler.handle_rpc_request, recaptures the original forward and leaves
         the configured batch sizes as they were."""
         self._run_on_two_ranks(_recapture_shapes)
+
+    def test_schedule_commit_requires_every_rank(self):
+        """A busy peer or a late failure on only one rank must preserve both rankers."""
+        self._run_on_two_ranks(_schedule_trial, "def score(r): return r.prompt_tokens")
 
     def test_control_calls_cross_the_messagepack_ipc(self):
         """A multimodal model carries RPCs over MessagePack, which takes only
@@ -249,7 +294,9 @@ class TestForwardHotReloadPlugin(CustomTestCase):
             plugin.set_recapture_shapes(
                 Engine(), decode_bs=[8, 1], prefill_tokens=[256]
             )
-        self.assertEqual(len(sent), 3)
+            plugin.hot_reload_schedule(Engine(), str(path))
+            plugin.restore_schedule(Engine())
+        self.assertEqual(len(sent), 5)
         for request in sent:
             self.assertEqual(msgpack_decode(msgpack_encode(request)), request)
 

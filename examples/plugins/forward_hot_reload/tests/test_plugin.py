@@ -236,12 +236,13 @@ class TestPublicHelpers(unittest.TestCase):
             p = Path(temp) / "candidate.py"
             p.write_bytes(b"def make_forward(original):\n    return original\n")
             plugin.hot_reload_forward(engine, str(p))
+            plugin.hot_reload_schedule(engine, str(p))
+        plugin.restore_schedule(engine)
         plugin.restore_forward(engine)
         plugin.set_recapture_shapes(engine, decode_bs=(8, 1), prefill_tokens=(256,))
         sent = {method for method, _ in engine.calls}
-        self.assertEqual(sent, set(plugin.RPC_METHOD_TO_HANDLER))
-        for method in sent:
-            handler = plugin.RPC_METHOD_TO_HANDLER[method]
+        self.assertEqual(sent, set(plugin.RPCS))
+        for method, handler in plugin.FORWARD_RPCS.items():
             self.assertTrue(callable(getattr(forward_hot_reload, handler)), method)
 
 
