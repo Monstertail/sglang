@@ -4,7 +4,7 @@ This is an opt-in SGLang plugin that replaces a **trusted** candidate's model `f
 
 The same plugin can [change the waiting-queue ranking policy](#scheduling-trials-on-an-idle-engine) or [replace the scheduler event loop](#replacing-the-scheduler-event-loop) while keeping the engine and model alive.
 
-See the [engine-level hot reload RFC](engine_hot_reload_rfc.md) for a proposal to extend these trials to individual Python functions and methods across TP ranks.
+The [engine-level hot reload RFC](engine_hot_reload_rfc.md) proposes applying edits across files in one trial. It combines AST diffs with runtime observations to decide which shared resources to rebuild.
 
 ![Control RPCs, reload targets and event loop recovery](roadmap.svg)
 

@@ -1,260 +1,325 @@
-# RFC — Engine-level function hot reload with zero core changes
+# RFC — Engine-level hot reload for coordinated Python edits
 
-**Status** — Proposal against [`codex/schedule-hot-reload` at `5bb17944e0`](https://github.com/Monstertail/sglang/tree/5bb17944e0e09500471fd2b5dd746931ed59da12/examples/plugins/forward_hot_reload).
-The examples below describe proposed APIs. The [current plugin](README.md) already
-supports forward, queue ranking and event-loop trials.
+**Proposal for [`codex/schedule-hot-reload`](https://github.com/Monstertail/sglang/tree/7f89d478ff7c0e8accfb2f035345aa7f39bcf4fd/examples/plugins/forward_hot_reload).**
+The [current plugin](README.md) supports forward, queue ranking and event-loop
+trials. The batch API, AST diff and runtime recorder below are proposed.
 
 ## Decision
 
-Let a developer or agent name a Python function anywhere in the engine by its
-defining module and qualified name. Install a compatible body in every owning
-tensor-parallel (TP) rank, run a fixed workload, then restore the original on
-the same engine. No per-target hook, source-tree scanner or core patch is needed.
+Make a **set of edits** the unit of checking, applying and undoing a trial.
+Find changed functions automatically, discover which resources depend on them,
+and install the entire set while all tensor-parallel (TP) ranks are idle.
+A successful graph trial performs one round of capture across the selected
+shapes, however many functions changed. One token restores the whole trial.
 
-**Location and state lifetime are separate decisions.** A scheduler helper
-called once per batch can pick up new code on its next call. A helper traced
-into a CUDA graph needs recapture. A helper used to pack weights has already
-produced tensors. Replacing its body alone leaves those tensors unchanged.
+Keep v1 under `examples/plugins/forward_hot_reload/`. Reuse the existing
+control RPC, TP votes and graph capture helpers. Target **zero changes under
+`python/sglang/`**, no extra HTTP endpoint and no per-target call wrappers.
 
-The first release targets a **private synchronous Python Engine, one trusted
-caller, one node, one TP group and one active trial**. The harness serializes
-all generation, streaming, control and update calls. Candidate code has the
-full privileges of the worker. Do not expose this RPC to untrusted clients.
+Scope is a private synchronous `sgl.Engine`, one trusted writer, one node,
+one TP group and one active trial. The harness serializes every Engine call
+through full response consumption. Candidates run with worker privileges.
+An idle check cannot protect against concurrent clients.
 
-## One experiment
+## A trial across two files
 
-Suppose an agent wants to test a smaller admission budget without changing
-the queue ranking policy. The existing [`Scheduler.get_admission_cap`](../../../python/sglang/srt/managers/scheduler.py)
-is a plain method. Save the following as `cap.py` outside the checkout.
+On a `shortest-prefill-first` engine, change the bodies of
+[`prefill_work`](../../../python/sglang/srt/managers/schedule_policies/rankers/base.py)
+and [`ShortestPrefillFirstRanker._leader_key`](../../../python/sglang/srt/managers/schedule_policies/rankers/shortest_prefill.py)
+in a separate checkout. The first computes uncached work. The second uses it
+to choose the leader among requests sharing a prefix. Test requests must see
+the new cost calculation and the new ranking rule together.
 
 ```python
-def get_admission_cap(self):
-    return min(
-        1, get_parallel().pp_max_micro_batch_size, self.get_max_running_requests()
-    )
+from sglang_forward_hot_reload import apply, check, observe, rollback
+
+# The running engine imports from the unchanged baseline checkout.
+with observe(engine):
+    engine.generate(shared_prefix_prompts, sampling_params)
+
+plan = check(engine, candidate_root="/work/trial/sglang/python/sglang")
+print(plan.targets, plan.reasons, plan.actions)
+if plan.live_eligible:
+    trial = apply(engine, plan)
+    try:
+        outputs = engine.generate(shared_prefix_prompts, sampling_params)
+    finally:
+        rollback(engine, trial)
 ```
 
-The plugin keeps the target's globals, so `get_parallel` resolves exactly where
-the original method resolves it. Enable the plugin before engine startup.
-The proposed helpers take an existing `engine` as their first argument.
+A workload must actually exercise prefix grouping and the ranking callback.
+If it misses a target, `check` reports the gap. Repeat observation with a
+representative batch or use a fresh engine. Measure leader selection and
+admission order as well as token IDs.
+
+For an agent that already knows the changes, `check(engine, patches=[...])`
+accepts explicit `(module:qualname, candidate_path)` pairs. Both inputs
+produce the same immutable plan. A single function is a batch of one.
 
 ```python
-from sglang_forward_hot_reload import (
-    hot_reload_function,
-    inspect_function,
-    restore_function,
+rankers = "sglang.srt.managers.schedule_policies.rankers"
+plan = check(
+    engine,
+    patches=[
+        (f"{rankers}.base:prefill_work", "work.py"),
+        (
+            f"{rankers}.shortest_prefill:ShortestPrefillFirstRanker._leader_key",
+            "leader.py",
+        ),
+    ],
 )
-
-target = "sglang.srt.managers.scheduler:Scheduler.get_admission_cap"
-base = inspect_function(engine, target)
-trial = hot_reload_function(engine, target, "cap.py", effect="runtime", expected=base)
-try:
-    outputs = engine.generate(prompts, sampling_params)
-finally:
-    restore_function(engine, trial)
 ```
 
-A rejected apply raises before the workload starts. Choose a baseline cap
-above one and issue several prompts together. Trace the admitted batch sizes
-before, during and after the trial. Identical tokens alone would not prove
-that the scheduler ran the candidate.
+## From source edits to a frozen batch
 
-## What can change
+1. **Pin the baseline.** Keep the engine checkout read-only for the session.
+   Pin a manifest of package paths and content hashes at launch. Compare
+   the candidate package to that baseline, including additions and deletions.
+   Ignore generated bytecode. Refuse drift in the baseline or a mismatch
+   between a compiled baseline definition and the code live on a rank.
+2. **Diff by definition.** Parse each changed Python file with `ast`. Index
+   functions and methods by defining module and qualified name. Compare the
+   trees without source positions. Replace eligible bodies with placeholders
+   and compare the remaining module and class structure. Formatting and
+   comments produce no writes. Changed imports (including local imports),
+   module constants, class layout, decorators, signatures, annotations,
+   defaults, added or removed definitions and native edits reject the
+   **whole** batch. Never apply just the easy hunks.
+3. **Normalize explicit edits.** Accept one undecorated synchronous `def` per
+   candidate with matching name and parameter names and kinds. Take defaults,
+   annotations and descriptor kind from the original. Insert the proposed
+   body in its baseline AST and run the same checks. Reject attempts to
+   redefine defaults or annotations. The explicit list defines the entire
+   trial. Ignore unrelated changes outside these inputs.
+4. **Freeze the input.** Copy the relevant bytes and a sorted manifest into a
+   private shared directory. Include baseline and candidate hashes. Compile
+   the enclosing modules without executing them and extract the code objects.
+   Every rank verifies the bytes it reads. `apply` uses only this frozen input,
+   so subsequent editor saves cannot change a checked trial.
 
-The target format is `module:qualname`. There is no list of allowed model or
-scheduler files. A request replaces **one definition** across the rank group,
-including aliases and previously bound methods that reference that function.
-All instances using the same definition change together. A class path cannot
-override a different method that an instance has already bound.
+Resolve targets through loaded module and class dictionaries without importing
+new modules or invoking descriptors. Unwrap static and class methods via
+`__func__`. Keep the live function's globals, defaults and descriptor. Check
+global references against those globals and builtins. Reject ambiguous names,
+wrappers, closures, generators, coroutines, properties, native targets,
+`__class__` cells and changes requiring a new binding. Exclude active frames,
+trial control, synchronization, ingestion and recovery code. A local helper
+may change with its enclosing body only if no previous callable escapes.
+Require the same definitions to be loaded on all ranks. The caller must
+confirm rank-only ownership. Scheduler RPCs cannot change a shared helper's
+copies in the driver, tokenizer, detokenizer or weight daemon.
 
-| Target or effect | Action | Resources retained |
+## Resolving cross-dependencies
+
+**The write set contains changed definitions. The rebuild set covers resources
+used by every affected caller.** A caller may contribute to the rebuild set
+without receiving a code write. The planner records a reason for each action.
+
+### 1. Preserve aliases and saved callbacks
+
+```text
+SchedulePlanner ──► imported alias ─────────────┐
+                                                ▼
+QueueMatch.leader_key ──► _leader_key ──► prefill_work
+                          [edited]        [edited]
+```
+
+[The planner](../../../python/sglang/srt/managers/schedule_policies/planner.py)
+imports the same helper. The ranker stores a bound method in `QueueMatch`
+during construction. Rebinding two module attributes would leave those old
+references alive. Assigning each existing function's `__code__` preserves
+both references. The unchanged planner sees the new helper on its next call.
+Deduplicate aliases by local function identity and require the same canonical
+target grouping across ranks. Conflicting bodies for an alias reject the batch.
+
+A saved **value** behaves differently. For example,
+[`Scheduler.get_admission_cap`](../../../python/sglang/srt/managers/scheduler.py)
+feeds both per-batch admission and `init_min_free_slots_delayer` at startup.
+The [delay threshold](../../../python/sglang/srt/managers/min_free_slots_delayer.py)
+can outlive the function that computed it. If this target joins the example
+batch, v1 returns `restart_required` for all three edits. Flushing KV does
+nothing to that threshold.
+
+### 2. Record who used each definition
+
+Use the existing [plugin registration](sglang_forward_hot_reload/__init__.py).
+The [scheduler process](../../../python/sglang/srt/managers/scheduler.py)
+calls `load_plugins()` before constructing the Scheduler. Install a hook
+around `Scheduler.__init__` to start rank-local observation. Keep the HTTP
+and detokenizer processes out of the recorder.
+The proposed analysis uses Python 3.12+ `sys.monitoring`. If the recorder
+cannot start, keep the existing plugin APIs usable and refuse batch planning.
+
+Record startup, explicit `observe` windows and plugin-driven recapture.
+The context manager brackets the probe requests with start and stop RPCs
+on every rank. Keep control traffic out of the evidence. In each window,
+record Python entries and their callers, keyed by source path and
+qualified name. Attribute non-escaping local code to its enclosing definition.
+Track a stack of resource owners at a few boundaries, using the actual loaded
+code objects. Stop monitoring in a `finally` block after each window. Keep
+the observations and a monotonically increasing evidence version per rank.
+Outside these windows, v1 adds no tracing to ordinary token execution.
+
+| Execution context | Evidence to keep | Minimum response |
 |---|---|---|
-| `runtime` — plain helper such as `HrrnRanker._uncached_len` | Replace the body at idle and flush managed KV on apply and restore | Processes, weights, graphs |
-| `graph` — inner layer, attention helper or `LogitsProcessor._get_logits` | Replace the body, flush KV and recapture every enabled, supported graph at the current shapes | Processes and weights |
-| Active normal or overlap event loop | Use the existing [loop supervisor](sglang_forward_hot_reload/event_loop.py) with its separate opt-in | Scheduler, weights and graphs |
-| Existing score callback or outer forward factory | Keep the existing `hot_reload_schedule` and `hot_reload_forward` APIs | Existing behavior |
-| Other process owners, startup state, unknown dependencies or unsupported code | Return `restart_required` with the reason and owner if known | No live mutation |
+| Request scheduling or sampling | Runtime caller | Swap bodies and flush managed KV |
+| Model forward or CUDA capture | Forward or graph caller, enabled phases | Also recapture all supported active graphs |
+| Loading weights, allocating pools, building backends or other initialization | Persistent resource owner | Require restart and flag any weight refresh |
+| Unknown owner, incomplete monitoring or an unobserved target | Gap and affected rank | Obtain more evidence or require restart |
 
-The caller supplies the effect explicitly. Use `graph` for a shared runtime and
-captured helper. For a target matching a live graph's model or layer forward,
-reject `runtime` even if requested. Exclude known initializers, weight loaders,
-active frames and code involved in request ingestion, trial control,
-synchronization or recovery. The plugin trusts the caller's assessment of
-how the target is used. It cannot infer all callers or detect every
-incorrectly declared runtime-only edit. If the owner,
-cached result or compiled use is uncertain, run a fresh revision.
+Use `Scheduler.init_tp_model_worker`, `init_memory_pools`,
+`init_all_attention_backends`, `init_all_cuda_graphs` and
+`ModelRunner.forward` as initial boundaries. Explicitly scope
+[`_recapture`](sglang_forward_hot_reload/forward_hot_reload.py) because it can
+bypass the Scheduler startup path. A designated capture scope supersedes the
+generic startup context. Preserve outer weight, pool and backend ownership
+even under nested calls. Graph replay alone emits no Python call events.
 
-`Engine.collective_rpc` reaches scheduler ranks. It cannot update the driver's
-copy of a shared function, HTTP, tokenizer, detokenizer or a weight daemon.
-The caller must identify rank-only execution. A missing definition on any
-rank rejects the group. A definition used in more than one process role needs
-a fresh revision even if it is loaded on all ranks.
+Keep the boundary names in one plugin adapter. Validate their presence and
+the expected stages for enabled features. A missing boundary, an untracked
+worker thread or an incomplete observation invalidates coverage. This avoids
+depending on the order or AST shape of statements inside a Scheduler method.
+Refactoring a lifecycle boundary still requires checking the adapter.
 
-## Implementation inside the plugin
+### 3. Combine the call paths on every rank
 
-### Resolve and compile once per rank
+Index direct calls, resolvable imports and same-class calls in loaded SGLang
+modules, including unchanged callers. Cache the index by source digest.
+Add observed edges, including callbacks dispatched through a registry.
+Retain edges from **both** the baseline and the candidate. A new call can
+introduce a dependency and a removed call can leave old state behind.
 
-1. Resolve the defining module from `sys.modules` without importing anything.
-   Walk module and class dictionaries directly to avoid descriptor execution.
-   Unwrap `staticmethod` and `classmethod` via `__func__`. Check defining
-   module, qualified name and the live descriptor again before writing.
-2. Accept a plain synchronous Python function or method. For wrappers,
-   closures, generators, coroutines, properties, native callables and compiled
-   dispatch objects, require a plain caller or a fresh revision. Replace an
-   enclosing function to change a local helper only if the old helper never
-   escapes. Reject `__class__` cells and zero-argument `super()` in v1.
-3. Verify the candidate bytes against the caller's SHA-256 digest. Accept exactly
-   one undecorated `def` with the same name, parameter names and kinds,
-   including varargs and keyword-only arguments. Omit defaults and annotations
-   in the candidate. Keep the live defaults and annotations. Extract the code
-   object from a compiled module without executing the module. Reject missing
-   global names in the target namespace and builtins. Check nested code too.
-4. Journal the function and both code objects. Assign `fn.__code__` in place,
-   preserving identity, descriptors and existing references. A module reload
-   or a class attribute assignment could leave imported aliases on old code.
-   Do not patch a function used by background threads, suspended work or a
-   cached compiler artifact. A live-frame check alone cannot establish this.
+```text
+edges = observed_calls ∪ baseline_calls ∪ candidate_calls
+pending = observed (definition, resource) pairs from every rank
+while pending has work:
+    take (caller, resource) from pending
+    skip if this pair was already visited
+    record resource for caller
+    for each caller → callee in edges:
+        enqueue (callee, resource) subject to the owner boundaries above
 
-### Coordinate through the existing RPC hook
+if any target lacks coverage on any rank: request a probe or refuse
+actions = union of required actions for every edited definition
+if any action requires restart: reject the entire live batch
+```
 
-Extend [the plugin entry point](sglang_forward_hot_reload/__init__.py) with
-one namespaced `plugin_function_trial` RPC and four operations. Use scalar
-parameters and the existing shared temporary status directory. Keep the
-current opt-in and avoid new flags, endpoints or hooks on the token path.
-Serialize the expected snapshot or trial token as JSON in one string.
-Return a reason code on refusal, including `restart_required` for unsupported
-edits. Only a successful apply yields a trial token.
+Keep a predecessor, rank and evidence source for each reason. Visiting each
+pair once handles cycles such as `A → B → A`. No request runs during
+installation, so mutually recursive bodies can be written in canonical order.
+No topological import sort is necessary. Cycles requiring new names or module
+initializers are outside v1.
 
-- `inspect` returns the engine session, monotonically increasing generation,
-  target, live code fingerprint and active graph configuration. Compare
-  equivalent code and configuration across ranks, never addresses or PIDs.
-- `apply` takes the expected snapshot, effect, path and digest. A stale
-  snapshot, changed binding or conflicting trial rejects before any write.
-- `restore` takes the committed trial token. Verify the session, generation
-  and the identity of the installed code object on each rank.
-- `status` reads the current generation and active trial on all ranks.
-  After a lost reply, query status before retrying. Discard the engine if
-  the outcome cannot be established.
+For example, [`ForwardMode.is_decode`](../../../python/sglang/srt/model_executor/forward_mode.py)
+has callers in the [Scheduler](../../../python/sglang/srt/managers/scheduler.py)
+and [Qwen3 forward](../../../python/sglang/srt/models/qwen3.py). Assume an
+otherwise eligible trial where rank 0 observes scheduling and rank 1 also
+observes a captured forward. The plan for **both** ranks includes graph
+recapture. Adding another graph-dependent edit costs no second round of
+capture. A persistent dependency on just one rank blocks the entire plan.
 
-Share a rank-zero session nonce at first inspection. Hash the logical
-code (bytecode, constants, names and argument layout) on the same Python
-build, excluding local paths. Keep the journal on the scheduler.
+| Evidence for one batch | Decision on every rank |
+|---|---|
+| Two ranking edits observed only during requests | Two writes, one KV flush, keep graphs |
+| Same edits plus a helper used by captured decode | Three writes, one flush, one round of graph capture |
+| Any edit also builds a retained startup value | No writes, return `restart_required` with the caller path |
+| A definition is missing, the base changed or the rank group changed | No writes, invalidate the plan |
 
-While a generic trial is pending or active, refuse other writes, including
-shape changes and the existing forward, ranker and loop controls. Conversely,
-require the original forward, ranker and loop and no pending loop change before
-a generic trial. Preserve previously selected capture shapes. Advance the
-generation on successful apply and restore.
+An unobserved dictionary dispatch, an alias to a tensor view or a cached
+result can evade both AST analysis and tracing. Restrict live changes to
+reviewed rank-local computations without untracked persistent side effects.
+Report unresolved dependencies on affected paths and refuse when coverage
+is uncertain. Caller hints can require a heavier action, never remove one.
+A successful plan does not prove equivalence to a cold start. If a trial
+requires new resources that were absent from the plan, abort before
+publication and require a fresh check or a restart.
 
-### Apply and recover
+## One transaction for the batch
 
-Reuse [the TP and graph helpers](sglang_forward_hot_reload/forward_hot_reload.py).
-The RPC executes synchronously on each scheduler thread. The harness holds a
-single lock for each Engine call through full response consumption. An idle
-check is only an observation. A concurrent server would need admission control
-through the whole transaction.
+Use one namespaced `plugin_function_trial` RPC through the existing
+`Engine.collective_rpc` path. Send the operation, manifest path and digest
+as scalars. Reuse the shared status directory. Keep one journal per
+scheduler. Block conflicting forward, shape, ranker and loop controls in both
+directions. Keep active event-loop edits on the [existing supervisor](sglang_forward_hot_reload/event_loop.py)
+and reject mixing them into a body batch.
 
-1. **Prepare.** Check topology, idle queues, outstanding overlap results,
-   pending controls and the target on every rank. For graph trials, run
-   `_preflight` and exclude draft, persistent, compiled or uncovered graphs,
-   backend reinitialization and incompatible prefill ownership. Compile under
-   the existing deadline. Vote with `_all_ranks` on the same version, old code,
-   candidate digest, effect and graph recipe. Reject before mutation on a
-   mismatch. Restrict the existing busy retry to explicit pre-write refusals.
-2. **Drain and install.** Flush KV, synchronize outstanding device work when
-   applicable and vote. Save the old code locally. Install the new code, then
-   vote again **before** any rank enters graph capture. If a rank failed to
-   install, undo the writes on every rank that succeeded and verify agreement.
-3. **Rebuild.** For graph trials reuse the shape selections in `_slot`,
-   `_recapture` and `_all_ranks(..., collective=True)`. Recapture
-   decode and any supported FULL/BREAKABLE prefill graphs together. Require
-   the existing Gloo capture barrier and custom all-reduce safeguards.
-4. **Verify and publish.** Check local parameter layout, process guard, graph
-   ownership and shapes. Stage per-rank reports with `_report` inside the last
-   vote. Only unanimous success publishes the trial token and releases the
-   caller. The client ignores staged results if the RPC fails.
-5. **Recover.** After a failed rebuild or final check, restore old code on
-   **all** ranks and vote before recapturing the old graph recipe. Verify
-   before continuing. Explicit restore uses the same drain, inverse write,
-   vote and rebuild order. If recovery, communication or a capture barrier
-   fails, stop the engine. Never serve with an uncertain graph or rank state.
+1. **Check.** Validate local inputs before gathering evidence. Collect
+   rank-specific observations with `_every_rank` after a common success vote.
+   Merge their union, then use `_all_ranks` to agree on the canonical plan.
+   The plan pins the session, generation, rank roster, evidence versions,
+   target fingerprints, candidate digest, actions and active graph shapes.
+   Use logical code fingerprints across ranks, retaining local object
+   identities for revalidation. Return the call paths and rejection reasons.
+2. **Prepare.** Revalidate that plan and every live binding under the exclusive
+   harness lock. Require idle schedulers, no pending controls or overlap work,
+   and the original forward, ranker and loop. For graphs use `_preflight` and
+   reject unsupported prefill owners, draft, persistent or compiled graphs.
+   Prepare every code object and its inverse before any write. A stale plan
+   requires another check. Only a pre-write busy refusal may be retried.
+3. **Install.** Flush KV once and synchronize outstanding device work. Vote.
+   Write the batch in the same order on every rank, tracking the successful
+   prefix locally. Vote again **before** entering any graph collective. A
+   mid-batch error on one rank makes every rank undo its own written prefix
+   in reverse order, including the rank that failed. Verify that every
+   rank restored the baseline before releasing the harness lock.
+4. **Rebuild and publish.** For a graph plan use the current `_slot` shapes,
+   `_recapture` and `_all_ranks(..., collective=True)`. Cover decode and
+   enabled FULL/BREAKABLE prefill together. Keep the Gloo capture barrier
+   and custom all-reduce safeguards. Verify bindings, local parameter layout,
+   process state, graph owners and shapes. Check new capture evidence
+   against the plan. Stage reports via `_report` inside the final vote.
+   Only unanimous success advances the generation and publishes a trial token.
+5. **Recover or undo.** After capture or verification fails, restore **all
+   original bodies first**, vote, then recapture the baseline graphs if
+   disturbed. Verify before releasing the caller. Explicit rollback checks
+   the token and every installed code identity, drains work, flushes KV and
+   follows the same inverse order. Never call forward-only `_swap` per edit.
+   Its rollback could capture an old forward with a new helper still installed.
 
-The existing `_swap` manages outer and layer forward bindings. Its recovery
-could recapture a graph while a generic helper still has the candidate body.
-Reuse the lower-level helpers above. Keep active loop replacement on the
-existing deferred path, which unwinds at the batch boundary and votes before
-the first poll. Never replay requests consumed by a failing candidate.
-
-Undo restores a code revision and rebuilds managed graphs. KV may be cold.
-It cannot rewind tensor writes, arbitrary caches, I/O or past scheduling
-decisions. A parameter layout check cannot detect changes to tensor contents.
-Use an isolated process for changes with these effects.
-
-## Covering edits that require a new process
-
-The optional second milestone is a small external experiment runner. It takes
-a complete candidate checkout and a known-good checkout, the original launch
-arguments and a replay workload. It starts an isolated child using the selected
-checkout, checks the imported SGLang path and revision, runs the workload, and
-can relaunch the known-good revision on failure. A loose candidate file cannot
-supply a missing source revision. Never rewrite the developer's working tree.
-
-This route can test a changed constructor, decorated function, driver or
-detokenizer implementation without a per-target hook. A native edit needs a
-matching build. The process, port, client handle, KV and graphs may all change.
-For compatible weights, attach a fresh Engine to a [standalone weight daemon](../../../python/sglang/srt/entrypoints/engine.py)
-using `--weight-cache-mode client`. The embedded daemon dies with its Engine.
-If loading, packing, quantization, layout or weight contents changed, refresh
-the producer or cold-load weights. Default to a cold load when in doubt.
-
-## Comparison with Live Update
-
-The [roadmap](https://github.com/sgl-project/sglang/issues/55337) and
-[merged interface](https://github.com/sgl-project/sglang/pull/56515) describe
-a broader development workflow. The comparison below uses the proposed
-[five-PR series](https://github.com/sgl-project/sglang/pull/57166) as of
-2026-12-31 UTC. Its first runnable server is [#57880](https://github.com/sgl-project/sglang/pull/57880).
-The series has already moved most tooling into an optional package.
-
-| Capability | This plugin proposal | Live Update series |
-|---|---|---|
-| Input and planning | One named definition and caller-declared effects | Isolated source revisions, function-level diff, observed stages and fallback rules |
-| Python changes | Compatible rank-side bodies, one active trial | Multiple edits, supported new helpers and bindings, some frontend edits |
-| Scheduling | Exclusive Python client and existing loop supervisor | Server-side admission gate, rank protocol and worker coordination |
-| Resource recovery | Flush KV and recapture supported graphs. Restart for backend initialization | Rebuild affected backends and graphs, optionally retain one graph generation |
-| Kernel edits | Change a Python caller of an available kernel. Rebuild native code separately | Supported Triton swaps and [CUDA JIT preparation](https://github.com/sgl-project/sglang/pull/57885) |
-| Restart and configuration | Optional whole-engine runner, separate weight owner | Worker restart retaining HTTP and tokenizer, compatible snapshots and selected configuration updates |
-| Undo | One in-memory inverse, recapture on graph undo | One source revision, binding journal and [optional graph restore](https://github.com/sgl-project/sglang/pull/59070) |
-
-Neither path guarantees that arbitrary state mutations are reversible.
-The [development guide](https://github.com/zanes-ops/sglang/blob/babfcdace653490b67eeb38c9e3f4d298ef979f5/tools/live_update/README.md#editing-rules-for-developers-and-agents)
-also calls for validation against a fresh process.
+Retain baseline evidence across trials. Keep trial observations separate and
+discard them on rollback. A completed rollback advances the generation too.
+Query `status` after a lost reply. Stop the engine on failed recovery,
+unresolved outcome, communication failure or capture timeout. Undo cannot
+reverse arbitrary tensor writes, external I/O or previously consumed requests.
 
 ## Estimated implementation size
 
-At `5bb17944e0`, the seven plugin Python files contain **1,752** physical
-lines. The plugin tests plus the [registered plugin test](../../../test/registered/unit/plugins/test_forward_hot_reload_plugin.py)
-contain **2,579**. These counts include comments and blanks. The table budgets
-additional Python lines, excluding this RFC and other documentation.
+At [`5bb17944e0`](https://github.com/Monstertail/sglang/tree/5bb17944e0e09500471fd2b5dd746931ed59da12/examples/plugins/forward_hot_reload)
+the seven plugin Python files contain **1,752** lines. Plugin tests and the
+[registered test](../../../test/registered/unit/plugins/test_forward_hot_reload_plugin.py)
+contain **2,579**. Counts include comments and blanks. The estimates below
+cover additional Python lines and exclude documentation.
 
-| Change | Implementation | Tests and probes |
+| v1 work | Implementation | Tests and probes |
 |---|---:|---:|
-| Qualified lookup, compilation and compatibility checks | 170–250 | 180–260 |
-| RPC, inspection, status and interlocks with existing controls | 90–140 | 90–150 |
-| Rank votes, journal, restore and failure handling | 180–280 | 170–260 |
-| Graph recipe, capture checks and inverse rebuild | 90–160 | 160–260 |
-| Eligibility checks and diagnostics | 70–120 | 100–170 |
-| **First milestone** | **600–950** | **700–1,100** |
-| Optional external revision runner | 180–320 | 150–260 |
-| **Both milestones** | **780–1,270** | **850–1,360** |
+| Function resolution, compatibility, RPC, journal, TP recovery and graph integration | 600–950 | 700–1,100 |
+| Multi-function manifest, alias checks and partial-write undo | 100–200 | 150–250 |
+| Baseline comparison, AST diff and candidate staging | 150–250 | 150–230 |
+| Runtime recording, call edges, resource planning and diagnostics | 200–400 | 200–320 |
+| **Additional v1 lines** | **1,050–1,800** | **1,200–1,900** |
 
-The first milestone would bring the whole plugin to roughly **2,352–2,702**
-implementation lines, with **zero changes under `python/sglang/`**. It assumes
-reuse of RPCs, TP votes, graph cleanup and loop supervision. Cross-process live
-patching, a dependency planner or a second capture engine would require a
-separate estimate. Test budgets include development-only probes.
+The resulting plugin would contain **2,802–3,552 implementation lines**.
+This estimate assumes a small set of boundaries, direct-call analysis and
+reuse of existing collectives and graph cleanup. It excludes a full Python
+call graph, automatic restart and the roadmap below.
 
-For scale, the Live Update series adds **7,653** Python lines in the optional
+## Comparison with Live Update
+
+The [upstream roadmap](https://github.com/sgl-project/sglang/issues/55337)
+and the [five-PR series](https://github.com/sgl-project/sglang/pull/57166)
+cover a broader development workflow. The comparison uses the proposed series
+as of 2026-12-31 UTC. The [merged interface](https://github.com/sgl-project/sglang/pull/56515)
+alone does not enable that workflow.
+
+| Capability | Plugin v1 proposal | Live Update series |
+|---|---|---|
+| Input | Package AST diff or explicit batch against a fixed base | Isolated source revisions and function-level diffs |
+| Dependency evidence | Rank startup, observed calls, old and new direct edges, conservative refusals | Multiple process roles, stage records, path defaults and optional dormant-call analysis |
+| Joint edits | Existing compatible Python bodies, one batch per trial | Multiple edits including supported new helpers and bindings |
+| Execution | Serialized private Engine, existing loop supervisor | Server admission gate, worker control, selected frontend edits |
+| Recovery | Restore all bodies and recapture affected graphs | Backend rebuild, optional saved graphs, worker restart and weight reuse |
+
+The Live Update series adds **7,653** Python lines in the optional
 provider and **5,877** test lines. Under `python/sglang/`, the interface
 directory changes by +304/−813 and 30 other Python files by +589/−118.
 The combined diff is 88 paths, +14,952/−954 including documentation and
@@ -270,25 +335,46 @@ is outside the count.
 
 ## Acceptance criteria
 
-1. **Python identity.** Check module functions, saved aliases, already bound
-   methods and static/class methods through apply and restore. Reject changed
-   signatures, closures, wrappers, missing names, stale tokens and active frames
-   without publishing a change.
-2. **Real scheduler.** On TP1 and TP2, run the admission example on normal and
-   overlap loops for 20 cycles. Confirm the cap changes, the old cap
-   returns, worker PIDs stay fixed and a busy or conflicting operation cannot
-   publish. Exercise a rank-local rejection, partial write and lost reply.
-3. **Real graph replay.** Install an observable logit change on a compatible
-   text model. Verify the first token and subsequent decode tokens, replay at
-   each selected bucket and exercise supported prefill modes. Compare token
-   IDs and logprobs against the same edit in a fresh process. After undo,
-   match the baseline with both reused and new prefixes.
-4. **Recovery.** Inject a capture error on one rank and a report-write failure.
-   Check that the old implementation runs on every rank after recoverable
-   failures. Force a failed inverse capture or missing peer in a disposable
-   engine and require termination within the configured watchdog deadline.
-5. **Costs.** Report apply and undo separately, including synchronization and
-   recapture. Record graph shapes, free device memory over repeated cycles,
-   and a matched cold baseline. Compare normal serving with the plugin off
-   and with control hooks enabled. Track restart reasons before adding more
-   automatic analysis.
+- **Discovery.** Detect both ranking edits in separate files, ignore formatting
+  and reject an additional unsupported hunk with zero writes. Explicit and AST
+  inputs for the same bodies must select identical targets and actions.
+  Change a candidate after check and verify that only frozen bytes can run.
+- **Shared references.** Test a saved import and an already bound callback
+  before, during and after the trial. Test duplicate aliases, conflicting
+  proposals and mutual recursion. Only changed definitions receive writes.
+- **Dependency coverage.** Exercise old and newly introduced edges, a dynamic
+  callback observed during warmup and a missing path. Show why a startup
+  dependency rejects the full batch. A missing stage hook must be reported.
+  Reordering statements inside one stage must not require an adapter change.
+- **TP and rollback.** Run 20 cycles on TP1 and TP2 with normal and overlap
+  scheduling. Test different observations per rank, busy refusal, stale
+  tokens, failure halfway through one rank's writes, failed capture, a report
+  error and a lost reply. Require baseline behavior on every recovered rank
+  or termination on failed recovery. Verify worker PIDs stay fixed on success.
+- **Graph replay.** Combine a ranking edit with an observable logit change.
+  Count one capture round on apply and one on undo. Exercise actual prefill
+  and decode replay at each selected shape. Compare token IDs and logprobs
+  against fresh processes on both revisions with existing and new prefixes.
+- **Cost.** Report observation, planning, apply and rollback times separately,
+  free device memory over cycles and ordinary inference with tracing disabled.
+
+## Roadmap beyond v1
+
+These items have separate resource and failure requirements. None is needed
+to accept the batch API or included in its line estimate.
+
+1. **CUDA JIT builds and switching.** Record specializations, dependencies
+   and exports, compile outside the workers and update cached callers. Require
+   a verified artifact and a reversible binding on every rank.
+2. **Fast graph undo.** Retain one compatible graph generation with its pool,
+   streams, backend state, buffers, kernels and collective registrations.
+   Start with single-GPU decode. Fall back to recapture when memory or
+   ownership checks fail.
+3. **HTTP continuity and worker restart.** Evaluate an external supervisor
+   with a stable gateway and a [standalone weight daemon](../../../python/sglang/srt/entrypoints/engine.py).
+   Relaunch a complete checkout. Reuse compatible snapshots only. Rebuild
+   weights after loading or packing changes. Keeping a port open does not
+   preserve live streams or sessions.
+4. **Broader edits.** Consider new helper bindings, backend reconstruction
+   and coordination with the driver, tokenizer and detokenizer after measuring
+   how often each missing capability forces a restart.
