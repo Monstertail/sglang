@@ -4,6 +4,8 @@ This is an opt-in SGLang plugin that replaces a **trusted** candidate's model `f
 
 The same plugin can [change the waiting-queue ranking policy](#scheduling-trials-on-an-idle-engine) or [replace the scheduler event loop](#replacing-the-scheduler-event-loop) while keeping the engine and model alive.
 
+See the [engine-level hot reload RFC](engine_hot_reload_rfc.md) for a proposal to extend these trials to individual Python functions and methods across TP ranks.
+
 ![Control RPCs, reload targets and event loop recovery](roadmap.svg)
 
 The plugin is primarily for **kernel-agent development and full-model evaluation**. It does **not** accelerate the inference kernels or permit arbitrary untrusted GPU code to run in a production server.
